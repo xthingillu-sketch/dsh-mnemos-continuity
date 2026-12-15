@@ -63,7 +63,7 @@ export async function saveMissState(file, state) {
 
 export async function appendMiss(file, rec) {
   await fs.mkdir(path.dirname(file), { recursive: true })
-  await fs.appendFile(file, JSON.stringify(rec) + '\n', 'utf8')
+  await fs.appendFile(file, JSON.stringify({ ...rec, id: randomUUID() }) + '\n', 'utf8')
 }
 
 export async function readMisses(file, onWarn = () => {}) {

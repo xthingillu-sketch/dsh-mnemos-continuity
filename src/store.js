@@ -102,6 +102,10 @@ export function splitTagTokens(tag) {
 }
 
 export function tagMatches(storedTags, wanted) {
+  if (typeof wanted === 'string' && /^(task|assign)[:=][^\s:=]+$/.test(wanted)) {
+    const canonical = wanted.replace('=', ':')
+    return Array.isArray(storedTags) && storedTags.some(tag => typeof tag === 'string' && tag.replace('=', ':') === canonical)
+  }
   const want = tagNeedle(wanted)
   if (!want || !Array.isArray(storedTags)) return false
   const wantTokens = want.split(/\s+/).filter(Boolean)
@@ -145,6 +149,25 @@ export function isIdentityPointer(m) {
 
 /** 任务图的标签前缀（`task:<taskId>`）。**与归档闸门共用这一处**，别在别处硬编码字符串。 */
 export const TASK_TAG_PREFIX = 'task:'
+
+function taskInputHasSecrets(input) {
+  const pending = [input]
+  const seen = new Set()
+  while (pending.length) {
+    const value = pending.pop()
+    if (typeof value === 'string' && findSecrets(value).length) return true
+    if (!value || typeof value !== 'object' || seen.has(value)) continue
+    seen.add(value)
+    for (const item of Object.values(value)) pending.push(item)
+  }
+  return false
+}
+
+function taskCheckpointLabel(assignment) {
+  const worker = assignment.workerSessionId ? `［执行会话 ${assignment.workerSessionId} · mnemos_task_handoff］` : ''
+  if (assignment.childGraphId) return worker + `［子图 ${assignment.childGraphId}］`
+  return worker + (assignment.checkpointRequired ? '［需要子图］先以 checkpointOf 开图，交接附 childGraphId' : '')
+}
 /** 标记"这是任务图本身"的标签。 */
 export const TASK_GRAPH_TAG = 'task-graph'
 /** 任务图未收尾的标签。收尾时把这条记录改成 `TASK_CLOSED_TAG`（唯一写者是主模型）。 */
@@ -258,19 +281,45 @@ function normalizeReviewGates(input) {
   return { ok: true, review: { planStatus: 'proposed', approvedAt: null, rejectedAt: null, gates } }
 }
 
-function reviewGateLine(g) {
-  return `- ${g.id}［${g.status}］${g.stage}` +
+function reviewGateLine(review, g, hasEvidence = true) {
+  const status = effectiveGateStatus(review, g, hasEvidence)
+  return `- ${g.id}［${status}］${g.stage}` +
     (g.required ? '' : '（可选）') +
     (g.reworkCount ? ` ×返工${g.reworkCount}` : '') +
-    (g.verdict ? ` → ${g.verdict}` : '')
+    (g.verdict && status !== '待重审' ? ` → ${g.verdict}` : '')
 }
 
-function reviewBlockedGates(task) {
-  const gates = task?.review?.gates
+function validReviewReport(record, reviewer, taskId) {
+  return record?.source === 'internal' && !record.supersededBy && record.sessionId === reviewer &&
+    tagMatches(record.tags, `${TASK_TAG_PREFIX}${taskId}`) &&
+    (!record.tags.includes(TASK_SCRATCH_TAG) || record.tags.includes(TASK_KEEP_TAG))
+}
+
+function gateAuthorized(review, id) {
+  return review.reviewerGateIds === undefined ||
+    (Array.isArray(review.reviewerGateIds) && review.reviewerGateIds.includes(id))
+}
+
+function hasCurrentPass(review, g) {
+  if (!gateAuthorized(review, g.id)) return false
+  return review.planStatus === 'approved' && g.status === 'passed' && g.verdict === 'pass' &&
+    Boolean(review.planVersion && review.reviewerSessionId && g.submissionId) &&
+    g.reviewedPlanVersion === review.planVersion && g.reviewedBySession === review.reviewerSessionId &&
+    g.reviewedSubmissionId === g.submissionId
+}
+
+function effectiveGateStatus(review, gate, hasEvidence = true) {
+  if (gate.status === 'passed' && (!hasEvidence || !hasCurrentPass(review, gate))) return '待重审'
+  return gate.status
+}
+
+function reviewBlockedGates(task, evidence) {
+  const review = task?.review
+  const gates = review?.gates
   if (!Array.isArray(gates)) return []
-  return gates.filter((g) => g.required && g.status !== 'passed').map((g) => ({
-    id: g.id, stage: g.stage, status: g.status,
-  }))
+  return gates.filter(g => g.required).map(g => ({
+    id: g.id, stage: g.stage, status: effectiveGateStatus(review, g, evidence.passed(g)),
+  })).filter(g => g.status !== 'passed')
 }
 
 
@@ -327,7 +376,7 @@ export function isArchiveProtected(m, openTaskIds = new Set()) {
   if (!m || m.layer !== 'short') return false
   if (m.source === 'validation') return true
   for (const tag of m.tags || []) {
-    if (typeof tag !== 'string' || !tag.startsWith(TASK_TAG_PREFIX)) continue
+    if (typeof tag !== 'string' || !(tag.startsWith(TASK_TAG_PREFIX) || tag.startsWith('task='))) continue
     if (openTaskIds.has(tag.slice(TASK_TAG_PREFIX.length))) return true
   }
   return false
@@ -343,7 +392,7 @@ export function collectOpenTaskIds(memories) {
     const tags = m && Array.isArray(m.tags) ? m.tags : null
     if (!tags || !tags.includes(TASK_GRAPH_TAG) || !tags.includes(TASK_OPEN_TAG)) continue
     for (const tag of tags) {
-      if (typeof tag === 'string' && tag.startsWith(TASK_TAG_PREFIX)) out.add(tag.slice(TASK_TAG_PREFIX.length))
+      if (typeof tag === 'string' && /^(?:task)[:=][^\s:=]+$/.test(tag)) out.add(tag.slice(TASK_TAG_PREFIX.length))
     }
   }
   return out
@@ -583,7 +632,6 @@ export class MemoryStore {
    * 是在**调用那一刻**同步取值的，落盘却是异步的。两个写者并发时：
    *   A 先取值（还没有 B 的记录）→ B 后取值（含 A+B）并落盘 → **A 的落盘更晚**
    *   → 磁盘上只剩 A 的内容，**B 的记录静默丢失**（内存里却还在，直到下次重载才发现）。
-   * 宿主折叠事件触发的异步写者（compaction-snapshot）让这个竞态比以前更容易撞上。
    *
    * 做法：所有写入排在一条 promise 链上，**后一次一定在前一次落盘之后才开始取值**，
    * 因此最后落盘的那次必然包含此前全部记录。
@@ -600,8 +648,8 @@ export class MemoryStore {
    *   因此每次落盘都在 `store-lock.js` 的跨进程锁内做「re-read + 按 id 合并 + 墓碑过滤」，
    *   详见 writeToDisk 与 store-lock.js 顶部的说明。
    */
-  save() {
-    const run = this.saveChain.then(() => this.writeToDisk())
+  save(reviewCommit) {
+    const run = this.saveChain.then(() => this.writeToDisk(reviewCommit))
     this.saveChain = run.then(() => {}, () => {})
     return run
   }
@@ -617,7 +665,7 @@ export class MemoryStore {
    * 合并规则见 store-lock.js 的 mergeMemories（不是"按 recency 取大者"，
    * 而是用 load 时的基线判断哪一侧真被改过；纯按 recency 会把别人的作废/衰减回滚掉）。
    */
-  async writeToDisk() {
+  async writeToDisk(reviewCommit) {
     await fs.mkdir(path.dirname(this.dataFile), { recursive: true })
     const lock = await acquireLock(this.dataFile, {
       staleMs: this.lockStaleMs,
@@ -629,6 +677,7 @@ export class MemoryStore {
       this.lockStats.acquired++
       if (lock.stale) this.lockStats.stolen++
     } else {
+      if (reviewCommit) return false
       // ★ fail-open：拿不到锁也照旧写。
       //   理由是**错的代价不对称**：极小的覆盖概率 vs "记忆根本写不进去"（后者损失更大）。
       this.lockStats.degraded++
@@ -665,7 +714,20 @@ export class MemoryStore {
       }
 
       // ── ② 按 id 合并（三方：用 load 时的基线判断哪一侧真被改过）──
-      let merged = mergeMemories(this.memories, freshArr, this.baseline)
+      let local = this.memories
+      if (reviewCommit) {
+        const { graph, expectedVersion } = reviewCommit
+        const disk = freshArr.find(record => record.id === graph.id)
+        if (disk?.version !== expectedVersion || this.memories.get(graph.id)?.version !== expectedVersion) return false
+        if (JSON.stringify(disk) !== this.baseline.get(graph.id)) return false
+        local = new Map(this.memories).set(graph.id, graph)
+        for (const record of reviewCommit.records || []) {
+          const previous = freshArr.find(entry => entry.id === record.id)
+          if (JSON.stringify(previous) !== this.baseline.get(record.id)) return false
+          local.set(record.id, record)
+        }
+      }
+      let merged = mergeMemories(local, freshArr, this.baseline)
 
       // ── ③ 墓碑：磁盘上已有的 + 本进程刚记的，合并后过滤掉这些 id ──
       const diskTombs = await readTombstones(this.dataFile)
@@ -676,6 +738,26 @@ export class MemoryStore {
       }
       this.tombstones = new Map(Object.entries(capped.table))
       for (const id of this.tombstones.keys()) merged.delete(id)
+      if (reviewCommit && !merged.has(reviewCommit.graph.id)) return false
+      if (reviewCommit?.records?.some(record => !merged.has(record.id))) return false
+      // 交接依赖只读：不能用本地旧副本覆盖并发作废或替代。
+      for (const dep of reviewCommit?.handoffDependencies || []) {
+        const current = merged.get(dep.id)
+        if (!current || JSON.stringify(current) !== dep.snapshot ||
+            JSON.stringify(freshArr.find(m => m.id === dep.id)) !== this.baseline.get(dep.id)) return false
+      }
+      if (reviewCommit?.requireReview || reviewCommit?.requireApproval) {
+        const evidence = this.reviewEvidence(reviewCommit.graph, merged)
+        if (!evidence.approved) return false
+        if (reviewCommit.requireReview && reviewCommit.graph.task.review.gates.some(gate => gate.required && !evidence.passed(gate))) return false
+        if (reviewCommit.replacingPass && evidence.passed(reviewCommit.replacingPass)) return false
+      }
+      if (reviewCommit?.event) {
+        const { event, reportTaskId } = reviewCommit
+        const id = event.reviewEvent.reportId
+        if (id && !validReviewReport(merged.get(id), event.sessionId, reportTaskId)) return false
+        merged.set(event.id, event)
+      }
 
       const before = this.memories.size
       this.memories = merged
@@ -696,6 +778,7 @@ export class MemoryStore {
       if (tombstoneChanged(diskTombs, capped.table)) {
         await writeTombstones(this.dataFile, capped.table)
       }
+      return true
     } finally {
       if (lock.ok) await releaseLock(this.dataFile)
     }
@@ -719,7 +802,7 @@ export class MemoryStore {
     }
     const id = randomUUID()
     const now = Date.now()
-    const recTags = Array.isArray(tags) ? tags.map(String) : []
+    const recTags = Array.isArray(tags) ? [...new Set(tags.map(tag => String(tag).replace(/^(task|assign)=(?=[^=:\s]+$)/u, '$1:')))] : []
     const wantAuto = source === 'autobiography'
     const autoCategory = wantAuto
       ? (AUTOBIOGRAPHY_CATEGORIES.includes(category) ? category : autobiographyCategoryOf({ tags: recTags }))
@@ -1052,7 +1135,7 @@ export class MemoryStore {
     if (!m) return false
     if (m.archiveOf) return true
     const tags = m.tags || []
-    if (tags.includes('session-archive')) return true
+    if (tags.includes('session-archive') || tags.includes('compaction-snapshot')) return true
     // 打标前生成的拼接档没有 archiveOf：detail 以成员块 `[<uuid> vN]` 或
     // 任务块 `[任务 <taskId>]` 开头；只匹配开头，避免正文里出现同形文本误伤。
     if (/^\[(?:[0-9a-f-]{36} v\d+|任务 [^\]]+)\]/i.test(String(m.detail || '').trimStart())) return true
@@ -1060,7 +1143,7 @@ export class MemoryStore {
   }
 
   recall({ query, tags, taskId, sessionId, mode, limit, includeArchives = false, source, category, offset = 0, includeCandidates = false }) {
-    let list = [...this.memories.values()]
+    let list = [...this.memories.values()].filter(m => m.kind !== 'task-review-event')
     list = list.filter((m) => m.source !== 'deprecated') // 废弃的错误内容不召回
     // 身份候选默认不可见：只有身份整理入口显式 includeCandidates 才读。
     if (!includeCandidates) list = list.filter((m) => !isIdentityCandidate(m))
@@ -1070,7 +1153,7 @@ export class MemoryStore {
     if (!includeArchives) list = list.filter((m) => !this.isArchiveLike(m))
     if (taskId) {
       const tag = `${TASK_TAG_PREFIX}${taskId}`
-      list = list.filter((m) => m.taskId === taskId || (m.tags || []).includes(tag))
+      list = list.filter((m) => m.taskId === taskId || tagMatches(m.tags, tag))
     }
     if (tags && tags.length) {
       list = list.filter((m) => tags.every((t) => tagMatches(m.tags, t)))
@@ -1160,12 +1243,12 @@ export class MemoryStore {
    * exclude 由会话级 seen ledger 提供。
    */
   fanSearch(query, { exclude = new Set(), limit = 30, top = 3 } = {}) {
-    const list = [...this.memories.values()].filter((m) => !this.isArchiveLike(m))
+    const list = this.fansearchCorpus()
     return searchMemories(list, query, { exclude, limit, top })
   }
 
   fansearchCorpus() {
-    return [...this.memories.values()].filter(m => !this.isArchiveLike(m))
+    return [...this.memories.values()].filter(m => m.kind !== 'task-review-event' && !this.isArchiveLike(m))
   }
 
   fansearchSentences() {
@@ -1312,8 +1395,10 @@ export class MemoryStore {
     let best = null
     for (const m of this.memories.values()) {
       if (m.sessionId !== sessionId) continue
+      if (m.source !== 'internal' || m.supersededBy || (m.tags || []).includes('curation-applied')) continue
       if (!(m.tags || []).includes('curation-proposal')) continue
       if (action && !(m.tags || []).includes(`curation:${action}`)) continue
+      if ((m.tags || []).includes('curation:identity') && (m.tags || []).includes('curation:experience')) continue
       if (!best || (m.createdAt || 0) > (best.createdAt || 0)) best = m
     }
     return best
@@ -1323,19 +1408,38 @@ export class MemoryStore {
    * 应用独立 curation proposal：身份/经验按提案变更，旧条目保留为历史版本。
    * 只做数据变更；不调用模型。proposal 必须带 curation:identity|experience。
    */
-  async applyCurationProposal(proposalId, { taskId = null } = {}) {
+  async applyCurationProposal(proposalId, { taskId = null, childId = null, expectedAction = null, signal, deadline = Infinity } = {}) {
     await this.ensureLoaded()
+    if (signal?.aborted || Date.now() >= deadline) return { ok: false, reason: '整理已取消或超时，未应用提案' }
     const proposal = this.memories.get(String(proposalId))
     if (!proposal) return { ok: false, reason: `proposal ${proposalId} 不存在` }
+    if (childId !== null && proposal.sessionId !== childId) return { ok: false, reason: '提案不属于本次整理会话' }
+    if (proposal.source !== 'internal' || proposal.supersededBy || !(proposal.tags || []).includes('curation-proposal')) {
+      return { ok: false, reason: '不是有效的内部整理提案' }
+    }
     if ((proposal.tags || []).includes('curation-applied')) {
       return { ok: false, reason: '该 proposal 已应用（idempotent guard）', revisionId: proposal.revisionId || null }
     }
-    const action = (proposal.tags || []).includes('curation:identity')
-      ? 'identity'
-      : (proposal.tags || []).includes('curation:experience') ? 'experience' : null
-    if (!action) return { ok: false, reason: 'proposal 缺少 curation:identity/experience 标签' }
+    const tags = proposal.tags || []
+    const actions = ['identity', 'experience'].filter(kind => tags.includes(`curation:${kind}`))
+    if (actions.length !== 1) return { ok: false, reason: '提案必须指定唯一整理类目' }
+    const [action] = actions
+    if (expectedAction !== null && action !== expectedAction) return { ok: false, reason: '提案类目与本次整理请求不符' }
     let data
     try { data = JSON.parse(String(proposal.detail || '')) } catch { return { ok: false, reason: 'proposal detail 不是合法 JSON' } }
+    if (!data || typeof data !== 'object' || Array.isArray(data) || (data.action != null && data.action !== action)) {
+      return { ok: false, reason: '提案正文类目或结构与整理请求不符' }
+    }
+    const list = value => value === undefined || Array.isArray(value)
+    const ids = value => Array.isArray(value) && value.every(id => typeof id === 'string' && id.trim())
+    const item = value => value && typeof value === 'object' && typeof value.summary === 'string' && value.summary.trim() && (value.evidenceIds === undefined || ids(value.evidenceIds))
+    if (!['keep', 'remove', 'add', 'replace', 'merge'].every(key => list(data[key])) ||
+        !ids(data.keep ?? []) || !ids(data.remove ?? []) ||
+        !(data.add ?? []).every(item) ||
+        !(data.replace ?? []).every(x => item(x) && ids([x.id])) ||
+        !(data.merge ?? []).every(x => item(x) && ids(x.from) && x.from.length > 0)) {
+      return { ok: false, reason: '整理提案操作格式无效' }
+    }
     const now = Date.now()
     const originGraph = taskId ? this.findTaskGraph(taskId) : null
     const origin = originGraph
@@ -2003,7 +2107,7 @@ export class MemoryStore {
     const tag = `${TASK_TAG_PREFIX}${taskId}`
     for (const m of this.memories.values()) {
       const tags = m.tags || []
-      if (tags.includes(TASK_GRAPH_TAG) && tags.includes(tag) && m.task) return m
+      if (tags.includes(TASK_GRAPH_TAG) && tagMatches(tags, tag) && m.task) return m
     }
     return null
   }
@@ -2028,22 +2132,23 @@ export class MemoryStore {
   /** 任务图的展示文本（每次更新后重渲染，让 recall 一眼看到进度）。 */
   renderTaskGraph(task) {
     const lines = [`目标：${task.goal}`, '分工：']
+    if (task.checkpointOf) lines.splice(1, 0, `父任务：${task.checkpointOf.taskId} · 分工 ${task.checkpointOf.assign}`)
     for (const a of task.assignments || []) {
       lines.push(
-        `- ${a.id}［${a.status}］${a.task}` +
+        `- ${a.id}［${a.status}］${a.task}` + taskCheckpointLabel(a) +
           (a.handoffId ? ` → handoff ${a.handoffId}` : '') +
           (a.note ? `（${a.note}）` : '')
       )
     }
     if (task.review?.gates?.length) {
       lines.push(`评审计划：${task.review.planStatus}`)
-      for (const gate of task.review.gates) lines.push(reviewGateLine(gate))
+      for (const gate of task.review.gates) lines.push(reviewGateLine(task.review, gate))
     }
     if (task.links?.length) lines.push(`前序：${task.links.map((l) => `${l.taskId}（${l.relation}）`).join('、')}`)
     if (task.done?.length) lines.push(`已完成：${task.done.length} 条`)
     if (task.uses?.length) lines.push(`依赖：${task.uses.length} 条`)
     if (task.notes) lines.push(`备注：${task.notes}`)
-    lines.push(`任务 id：${task.id}（未收尾）`)
+    lines.push(`任务 id：${task.id}（${task.reclaimedAt != null ? '未收尾，已归档' : '未收尾'}）`)
     return lines.join('\n')
   }
 
@@ -2051,8 +2156,24 @@ export class MemoryStore {
    * 开一张任务图。**只该由主模型调用。**
    * @returns `{ok:true, taskId, graphId, assignments}` 或 `{ok:false, reason}`
    */
-  async openTask({ goal, assignments = [], reviewGates = [], notes = '', links = [], sessionId = null } = {}) {
+  async openTask({ goal, assignments = [], reviewGates = [], notes = '', links = [], checkpointOf, sessionId = null } = {}) {
+    if (taskInputHasSecrets(arguments[0])) return { ok: false, reason: '任务输入疑似含凭据，请脱敏后重试' }
     await this.ensureLoaded()
+    let checkpoint = null
+    if (checkpointOf !== undefined) {
+      const { taskId, assign } = checkpointOf ?? {}
+      const parent = typeof taskId === 'string' ? this.findOpenTask(taskId) : null
+      if (!sessionId || !parent?.sessionId || parent.sessionId === sessionId ||
+          !parent.task.assignments.some(a => a.id === assign && a.checkpointRequired === true &&
+            (!a.workerSessionId || a.workerSessionId === sessionId))) {
+        return { ok: false, reason: '子图需要独立会话及有效的父图分工' }
+      }
+      const existing = [...this.memories.values()].find(m => m.sessionId === sessionId &&
+        m.source !== 'deprecated' && !m.supersededBy && m.tags?.includes(TASK_GRAPH_TAG) && m.tags.includes(TASK_OPEN_TAG) &&
+        m.task?.checkpointOf?.taskId === taskId && m.task.checkpointOf.assign === assign && !m.task.closedAt && !m.task.reclaimedAt)
+      if (existing) return { ok: true, taskId: existing.task.id, graphId: existing.id, ownerSession: sessionId }
+      checkpoint = { taskId, assign }
+    }
     const g = String(goal || '').trim()
     if (!g) return { ok: false, reason: 'goal 不能为空' }
     const normalizedReview = normalizeReviewGates(reviewGates)
@@ -2063,7 +2184,8 @@ export class MemoryStore {
       const taskText = String(a?.task || '').trim()
       if (!id || !taskText) return { ok: false, reason: '每个分工都要有 id 与 task' }
       if (cleaned.some((x) => x.id === id)) return { ok: false, reason: `分工 id 重复：${id}` }
-      cleaned.push({ id, task: taskText, status: 'pending', handoffId: null, note: '' })
+      if (a.checkpointRequired !== undefined && typeof a.checkpointRequired !== 'boolean') return { ok: false, reason: 'checkpointRequired 必须是布尔值' }
+      cleaned.push({ id, task: taskText, status: 'pending', handoffId: null, note: '', ...(a.checkpointRequired === true ? { checkpointRequired: true } : {}) })
     }
     const newId = `t-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`
     const now = Date.now()
@@ -2105,6 +2227,7 @@ export class MemoryStore {
       done: [],
       uses: [],
       links: cleanedLinks,
+      ...(checkpoint ? { checkpointOf: checkpoint } : {}),
       review: normalizedReview.review,
       openedAt: now,
       lastActivityAt: now,
@@ -2140,32 +2263,75 @@ export class MemoryStore {
     }
   }
 
+  async submitHandoff({ taskId, assign, summary, content, childGraphId, sessionId } = {}) {
+    if (taskInputHasSecrets(arguments[0])) return { ok: false, reason: '任务输入疑似含凭据，请脱敏后重试' }
+    await this.ensureLoaded()
+    const graph = this.findOpenTask(taskId)
+    const slot = graph?.task.assignments.find(a => a.id === assign)
+    if (!sessionId || !graph?.sessionId || graph.sessionId === sessionId || slot?.workerSessionId !== sessionId) {
+      return { ok: false, reason: '仅创建者指定的执行会话可提交交接' }
+    }
+    if (slot.status === 'done' || typeof summary !== 'string' || !summary.trim() || summary.length > 500 ||
+        typeof content !== 'string' || !content.trim() || content.length > 24000) return { ok: false, reason: '分工已完成或交接内容无效' }
+    if (slot.checkpointRequired || childGraphId !== undefined) {
+      const child = this.memories.get(childGraphId)
+      if (!child?.tags?.includes(TASK_GRAPH_TAG) || child.sessionId !== sessionId || child.supersededBy || child.source !== 'internal' ||
+          child.task?.checkpointOf?.taskId !== taskId || child.task.checkpointOf.assign !== assign) {
+        return { ok: false, reason: '请先补齐本人在本分工下的子图' }
+      }
+    }
+    const now = Date.now()
+    const record = { id: randomUUID(), version: 1, layer: 'short', source: 'internal', salience: 'normal',
+      kind: 'task-handoff', graphId: graph.id, sessionId, taskId, assign, createdAt: now, recency: now,
+      tags: [`task:${taskId}`, `assign:${assign}`], summary: summary.trim(), detail: content.trim(),
+      ...(childGraphId ? { childGraphId } : {}) }
+    const handoffDependencies = childGraphId ? [{ id: childGraphId, snapshot: JSON.stringify(this.memories.get(childGraphId)) }] : []
+    if (!(await this.save({ graph, expectedVersion: graph.version, records: [record], handoffDependencies }))) {
+      return { ok: false, reason: '父图已变化或存储忙，请重新打开任务图' }
+    }
+    return { ok: true, taskId, assign, handoffId: record.id, ...(childGraphId ? { childGraphId } : {}) }
+  }
+
   /**
    * 把某个分工的回执填进任务图。**只该由图的创建者会话调用**（单写者）。
    * @returns `{ok:true,...}` 或 `{ok:false, reason}`
    */
-  async updateTask({ taskId, assign, status, handoffId = null, note = '', sessionId = null } = {}) {
+  async updateTask({ taskId, assign, status, handoffId = null, childGraphId = null, note = '', workerSessionId, sessionId = null } = {}) {
+    if (taskInputHasSecrets(arguments[0])) return { ok: false, reason: '任务输入疑似含凭据，请脱敏后重试' }
     await this.ensureLoaded()
     const graph = this.findOpenTask(taskId)
     if (!graph) return { ok: false, reason: `找不到未收尾的任务 ${taskId}（可能已收尾或不存在）` }
-    if (graph.sessionId && sessionId && graph.sessionId !== sessionId) {
-      return { ok: false, reason: '只有创建这张任务图的会话能更新它（单写者，避免并发丢更新）' }
+    if (!graph.sessionId || graph.sessionId !== sessionId) {
+      return { ok: false, reason: '只有创建这张任务图的会话能更新它；指定执行会话请用 mnemos_task_handoff' }
     }
-    const a = (graph.task.assignments || []).find((x) => x.id === assign)
+    const nextGraph = structuredClone(graph)
+    const a = (nextGraph.task.assignments || []).find((x) => x.id === assign)
     if (!a) return { ok: false, reason: `任务 ${taskId} 里没有分工 ${assign}` }
     const st = String(status || '').trim()
     if (!TASK_STATUSES.includes(st)) return { ok: false, reason: `status 只能是 ${TASK_STATUSES.join(' / ')}` }
+    if (workerSessionId !== undefined) {
+      if (typeof workerSessionId !== 'string' || !workerSessionId.trim() || workerSessionId.trim() !== workerSessionId ||
+          workerSessionId.length > 200 || workerSessionId === sessionId || a.status !== 'pending' || st !== 'pending' ||
+          handoffId || childGraphId || a.handoffId || a.workerSessionId) return { ok: false, reason: '仅可为未绑定的待办分工指定独立执行会话' }
+      const next = structuredClone(graph)
+      next.task.assignments.find(item => item.id === assign).workerSessionId = workerSessionId
+      next.version++
+      next.recency = next.task.lastActivityAt = Date.now()
+      next.detail = this.renderTaskGraph(next.task)
+      if (!(await this.save({ graph: next, expectedVersion: graph.version }))) return { ok: false, reason: '分工绑定冲突' }
+      return { ok: true, taskId, assign, status: st, graphVersion: next.version }
+    }
     if (handoffId) {
       const h = this.memories.get(String(handoffId))
       if (!h) return { ok: false, reason: `handoffId ${handoffId} 不存在` }
-      if (!(h.tags || []).includes(`${TASK_TAG_PREFIX}${taskId}`)) {
+      if (!tagMatches(h.tags, `${TASK_TAG_PREFIX}${taskId}`)) {
         return { ok: false, reason: `handoffId ${handoffId} 不属于任务 ${taskId}` }
       }
       // ★ V6-07（2026-10-21）：交接记录必须**标明属于哪个分工**。
       //   只校验"属于本图"时，同一个 handoff 能同时交给 p1/p2/p3 ——
       //   "谁交付了什么"就只剩正文里的手写说明，机械层面无法核对。
       const assignTag = `assign:${a.id}`
-      if (!(h.tags || []).includes(assignTag)) {
+      if (!tagMatches(h.tags, assignTag)) {
         return {
           ok: false,
           reason:
@@ -2173,16 +2339,45 @@ export class MemoryStore {
             `同一 handoff 不能交给多个分工）`,
         }
       }
-      a.handoffId = String(handoffId)
+      if (nextGraph.task.assignments.some(other => other !== a && other.handoffId === String(handoffId))) {
+        return { ok: false, reason: '同一 handoff 不能交给多个分工' }
+      }
     }
+    const acceptedHandoffId = handoffId || a.handoffId
+    const acceptedChildId = childGraphId || a.childGraphId
+    if (handoffId || childGraphId || st === 'done') {
+      const receipt = this.memories.get(acceptedHandoffId)
+      if (a.workerSessionId && (receipt?.kind !== 'task-handoff' || receipt.graphId !== graph.id ||
+          receipt.sessionId !== a.workerSessionId || receipt.assign !== assign || receipt.taskId !== taskId ||
+          (receipt.childGraphId || null) !== (acceptedChildId || null))) return { ok: false, reason: '请采用指定执行会话的专用交接回执及对应子图' }
+      if (!receipt || receipt.source === 'deprecated' || receipt.supersededBy ||
+          !tagMatches(receipt.tags, `${TASK_TAG_PREFIX}${taskId}`) || !tagMatches(receipt.tags, `assign:${a.id}`)) {
+        return { ok: false, reason: '交接已失效、缺失或不属于此分工；请补交有效回执，分工状态未修改' }
+      }
+    }
+    if (childGraphId || (handoffId && a.childGraphId) || (st === 'done' && (a.checkpointRequired || a.childGraphId))) {
+      const child = this.memories.get(acceptedChildId)
+      const receipt = this.memories.get(acceptedHandoffId)
+      if (!child?.tags?.includes(TASK_GRAPH_TAG) || child.source === 'deprecated' || child.supersededBy ||
+          child.task?.checkpointOf?.taskId !== taskId || child.task.checkpointOf.assign !== a.id ||
+          !child.sessionId || child.sessionId === sessionId || child.sessionId !== receipt?.sessionId) {
+        return { ok: false, reason: '需要同一执行会话的交接和对应的子图；分工状态未修改' }
+      }
+      a.childGraphId = acceptedChildId
+    }
+    if (handoffId) a.handoffId = String(handoffId)
     a.status = st
     if (note) a.note = String(note)
-    graph.version += 1
-    graph.recency = Date.now()
-    graph.task.lastActivityAt = Date.now() // ★ 有进展就不算孤儿（过期回收看的是这个字段）
-    graph.detail = this.renderTaskGraph(graph.task)
-    await this.save()
-    return { ok: true, taskId, assign: a.id, status: a.status, handoffId: a.handoffId, graphVersion: graph.version }
+    nextGraph.version += 1
+    nextGraph.recency = nextGraph.task.lastActivityAt = Date.now()
+    nextGraph.detail = this.renderTaskGraph(nextGraph.task)
+    const handoffDependencies = handoffId || childGraphId || st === 'done'
+      ? [acceptedHandoffId, acceptedChildId].filter(Boolean).map(id => ({ id, snapshot: JSON.stringify(this.memories.get(id)) }))
+      : []
+    if (!(await this.save({ graph: nextGraph, expectedVersion: graph.version, handoffDependencies }))) {
+      return { ok: false, reason: '分工、交接或子图已变化，或存储忙；请重新打开任务图' }
+    }
+    return { ok: true, taskId, assign: a.id, status: a.status, handoffId: a.handoffId, graphVersion: nextGraph.version }
   }
 
   /**
@@ -2191,23 +2386,39 @@ export class MemoryStore {
    */
   async taskGate({
     taskId, gateId = null, action, claims = '', evidenceIds = [], knownGaps = [],
-    verdict = null, failedCriteria = [], missingEvidence = [], note = '',
+    verdict = null, failedCriteria = [], missingEvidence = [], note = '', reportId = null,
+    submissionId = null,
+    planVersion = null,
+    reviewerSessionId = null,
+    reviewerGateIds = undefined,
     reviewGates = undefined, sessionId = null,
   } = {}) {
+    if (taskInputHasSecrets(arguments[0])) return { ok: false, reason: '任务输入疑似含凭据，请脱敏后重试' }
     await this.ensureLoaded()
-    const graph = this.findOpenTask(taskId)
-    if (!graph) return { ok: false, reason: `找不到未收尾的任务 ${taskId}（可能已收尾或不存在）` }
+    const currentGraph = this.findOpenTask(taskId)
+    if (!currentGraph) return { ok: false, reason: `找不到未收尾的任务 ${taskId}（可能已收尾或不存在）` }
+    const expectedVersion = currentGraph.version
+    const graph = structuredClone(currentGraph)
     const act = String(action || '').trim()
     const reviewerAction = ['approve-plan', 'reject-plan', 'verdict'].includes(act)
-    const ownerAction = ['submit', 'revise-plan'].includes(act)
+    const makeReviewEvent = payload => ({
+      id: randomUUID(), version: 1, layer: 'cold', source: 'internal',
+      kind: 'task-review-event', graphId: graph.id, createdAt: Date.now(),
+      sessionId, reviewEvent: { action: act, reviewerSessionId: sessionId, ...payload },
+    })
+    let event
+    const ownerAction = ['submit', 'revise-plan', 'assign-reviewer'].includes(act)
     if (!reviewerAction && !ownerAction) {
-      return { ok: false, reason: 'action 只能是 approve-plan / reject-plan / submit / verdict / revise-plan' }
+      return { ok: false, reason: '未知评审动作' }
     }
     const owner = graph.sessionId || null
-    if (ownerAction && owner && sessionId && owner !== sessionId) {
-      return { ok: false, reason: 'submit/revise-plan 只能由创建这张任务图的会话调用' }
+    if (!owner || !sessionId) {
+      return { ok: false, reason: '缺少任务图所有者或当前会话身份，不能改写评审状态' }
     }
-    if (reviewerAction && owner && sessionId === owner) {
+    if (ownerAction && owner !== sessionId) {
+      return { ok: false, reason: '只有任务图创建者能提交、修订或指定评审' }
+    }
+    if (reviewerAction && sessionId === owner) {
       return { ok: false, reason: '评审动作必须来自创建者会话之外（不能自己批准自己）' }
     }
     const now = Date.now()
@@ -2222,7 +2433,7 @@ export class MemoryStore {
       graph.version += 1
       graph.recency = now
       graph.detail = this.renderTaskGraph(graph.task)
-      await this.save()
+      if (!(await this.save({ graph, expectedVersion }))) return { ok: false, reason: '评审提交冲突或存储忙，请重新打开任务图' }
       return {
         ok: true, taskId, action: act,
         planStatus: graph.task.review?.planStatus || null,
@@ -2234,8 +2445,15 @@ export class MemoryStore {
       return { ok: false, reason: '这张任务图没有评审计划（reviewGates）；先 revise-plan 或重开图' }
     }
     if (act === 'approve-plan' || act === 'reject-plan') {
+      if (review.reviewerSessionId !== sessionId) return { ok: false, reason: '仅指定评审会话可修改评审状态' }
+      if (!review.planVersion || review.planVersion !== planVersion) {
+        return { ok: false, reason: '请重新打开任务图并提交当前计划版本' }
+      }
       if (review.planStatus === 'approved' && act === 'approve-plan') {
         return { ok: true, taskId, action: act, planStatus: 'approved', already: true }
+      }
+      if (review.planStatus === 'rejected' && act === 'reject-plan') {
+        return { ok: true, taskId, action: act, planStatus: 'rejected', already: true }
       }
       if (review.planStatus === 'rejected' && act === 'approve-plan') {
         return { ok: false, reason: '评审计划已被拒绝；主模型先 revise-plan 再重新批准' }
@@ -2244,20 +2462,51 @@ export class MemoryStore {
       review.approvedAt = act === 'approve-plan' ? now : review.approvedAt
       review.rejectedAt = act === 'reject-plan' ? now : review.rejectedAt
       review.note = clipText(note, REVIEW_GATE_TEXT_MAX).text
+      event = makeReviewEvent({ planVersion, at: now, note: review.note })
       graph.task.lastActivityAt = now
       graph.version += 1
       graph.recency = now
       graph.detail = this.renderTaskGraph(graph.task)
-      await this.save()
+      if (!(await this.save({ graph, expectedVersion, event }))) return { ok: false, reason: '评审提交冲突或存储忙，请重新打开任务图' }
       return { ok: true, taskId, action: act, planStatus: review.planStatus }
     }
+    if (act === 'assign-reviewer') {
+      if (review.planStatus !== 'proposed') return { ok: false, reason: '计划已裁决；请先修订计划再换评审' }
+      const reviewer = typeof reviewerSessionId === 'string' ? reviewerSessionId.trim() : ''
+      if (!reviewer || reviewer === owner || reviewer.length > 200) return { ok: false, reason: '请指定非创建者的评审会话 ID' }
+      const allIds = review.gates.map(g => g.id)
+      const scope = reviewerGateIds === undefined ? allIds : reviewerGateIds
+      if (!Array.isArray(scope) || !scope.length || new Set(scope).size !== scope.length ||
+          scope.some(id => !allIds.includes(id)) || review.gates.some(g => g.required && !scope.includes(g.id))) {
+        return { ok: false, reason: '授权范围须为计划内不重复的关卡 ID，且覆盖所有必审关卡' }
+      }
+      review.reviewerGateIds = [...scope]
+      review.reviewerSessionId = reviewer
+      review.planVersion = randomUUID()
+      graph.task.lastActivityAt = now
+      graph.version += 1
+      graph.recency = now
+      graph.detail = this.renderTaskGraph(graph.task)
+      if (!(await this.save({ graph, expectedVersion }))) return { ok: false, reason: '评审提交冲突或存储忙，请重新打开任务图' }
+      return { ok: true, taskId, action: act, planStatus: review.planStatus }
+    }
+    if (reviewerAction && review.reviewerSessionId !== sessionId) return { ok: false, reason: '仅指定评审会话可写裁决' }
     const gate = review.gates.find((g) => g.id === String(gateId || '').trim())
     if (!gate) return { ok: false, reason: `评审计划里没有 gate ${gateId}` }
+    const currentEvidence = this.reviewEvidence(graph)
+    if (review.planStatus === 'approved' && !currentEvidence.approved) {
+      return { ok: false, reason: '当前计划缺少有效批准记录，请修订计划并重审' }
+    }
+    let replacingPass
+    if (act === 'verdict' && !gateAuthorized(review, gate.id)) return { ok: false, reason: '此关卡不在指定评审的授权范围内' }
     if (act === 'submit') {
       if (review.planStatus !== 'approved') {
         return { ok: false, reason: `评审计划尚未批准（当前 ${review.planStatus}）` }
       }
-      if (gate.status === 'passed') return { ok: false, reason: `gate ${gate.id} 已通过，不能重复提交` }
+      if (hasCurrentPass(review, gate)) {
+        if (currentEvidence.passed(gate)) return { ok: false, reason: `gate ${gate.id} 已通过，不能重复提交` }
+        replacingPass = { id: gate.id, submissionId: gate.submissionId }
+      }
       const evidence = [...new Set((Array.isArray(evidenceIds) ? evidenceIds : [])
         .map((x) => clipText(x, REVIEW_EVIDENCE_TEXT_MAX).text).filter(Boolean))]
       if (evidence.length > REVIEW_EVIDENCE_MAX) return { ok: false, reason: `evidenceIds 最多 ${REVIEW_EVIDENCE_MAX} 条` }
@@ -2265,7 +2514,16 @@ export class MemoryStore {
         .map((x) => clipText(x, REVIEW_GATE_TEXT_MAX).text).filter(Boolean).slice(0, 10)
       const c = clipText(claims, 2000)
       if (!c.text && !evidence.length) return { ok: false, reason: 'submit 至少要给 claims 或 evidenceIds' }
+      if (gate.verdict === 'rework') {
+        gate.previousRework = {
+          failedCriteria: gate.failedCriteria, missingEvidence: gate.missingEvidence, note: gate.note,
+          submissionId: gate.submissionId, reviewedAt: gate.reviewedAt,
+          ...(gate.reviewedBySession ? { reviewedBySession: gate.reviewedBySession } : {}),
+          ...(gate.reviewedPlanVersion ? { reviewedPlanVersion: gate.reviewedPlanVersion } : {}),
+        }
+      }
       gate.status = 'submitted'
+      gate.submissionId = randomUUID()
       gate.claims = c.text
       gate.knownGaps = gaps
       gate.evidenceIds = evidence
@@ -2275,12 +2533,30 @@ export class MemoryStore {
       gate.note = ''
       gate.submittedAt = now
       gate.reviewedAt = null
+      delete gate.reviewedBySession
+      delete gate.reviewedPlanVersion
+      delete gate.reviewedSubmissionId
     } else {
+      if (review.planStatus !== 'approved') {
+        return { ok: false, reason: '评审计划不再有效；请修订计划并重新提交证据' }
+      }
       if (gate.status !== 'submitted') {
         return { ok: false, reason: `gate ${gate.id} 当前是 ${gate.status}，只有 submitted 才能 verdict` }
       }
       const v = String(verdict || '').trim()
+      if (!gate.submissionId || submissionId !== gate.submissionId) {
+        return { ok: false, reason: '提交版本已变更，请重新打开任务图' }
+      }
       if (!REVIEW_VERDICTS.includes(v)) return { ok: false, reason: `verdict 只能是 ${REVIEW_VERDICTS.join(' / ')}` }
+      if (reportId !== null) {
+        const report = typeof reportId === 'string' ? this.memories.get(reportId) : null
+        if (!validReviewReport(report, sessionId, taskId)) {
+          if (report?.tags?.includes(TASK_SCRATCH_TAG) && !report.tags.includes(TASK_KEEP_TAG)) {
+            return { ok: false, reason: '临时报告须带 keep 标签才能引用' }
+          }
+          return { ok: false, reason: '报告必须是当前评审会话在本任务下写入的有效内部记忆' }
+        }
+      }
       const failed = (Array.isArray(failedCriteria) ? failedCriteria : [])
         .map((x) => clipText(x, REVIEW_GATE_TEXT_MAX).text).filter(Boolean).slice(0, 10)
       const missing = (Array.isArray(missingEvidence) ? missingEvidence : [])
@@ -2293,6 +2569,11 @@ export class MemoryStore {
       gate.missingEvidence = missing
       gate.note = clipText(note, REVIEW_GATE_TEXT_MAX).text
       gate.reviewedAt = now
+      gate.reviewedBySession = sessionId
+      gate.reviewedPlanVersion = review.planVersion
+      gate.reviewedSubmissionId = submissionId
+      event = makeReviewEvent({ planVersion: review.planVersion, submissionId, gateId: gate.id, at: now, verdict: v,
+        failedCriteria: failed, missingEvidence: missing, note: gate.note, ...(reportId ? { reportId } : {}) })
       if (v === 'pass') gate.status = 'passed'
       else if (v === 'rework') { gate.status = 'rework'; gate.reworkCount += 1 }
       else gate.status = 'escalated'
@@ -2301,12 +2582,14 @@ export class MemoryStore {
     graph.version += 1
     graph.recency = now
     graph.detail = this.renderTaskGraph(graph.task)
-    await this.save()
+    if (!(await this.save({ graph, expectedVersion, event, reportTaskId: taskId, requireApproval: true, replacingPass }))) {
+      return { ok: false, reason: '评审提交冲突或存储忙，请重新打开任务图' }
+    }
     return {
       ok: true, taskId, action: act, gateId: gate.id,
       gateStatus: gate.status, planStatus: review.planStatus,
       reworkCount: gate.reworkCount,
-      blockedGates: reviewBlockedGates(graph.task),
+      blockedGates: reviewBlockedGates(graph.task, this.reviewEvidence(graph)),
     }
   }
 
@@ -2315,10 +2598,11 @@ export class MemoryStore {
    * `memoryId` 可选：有产物/证据时指向那条记忆（它必须带本任务的 tag）。
    */
   async appendTaskDone({ taskId, text, memoryId = null, sessionId = null } = {}) {
+    if (taskInputHasSecrets(arguments[0])) return { ok: false, reason: '任务输入疑似含凭据，请脱敏后重试' }
     await this.ensureLoaded()
     const graph = this.findOpenTask(taskId)
     if (!graph) return { ok: false, reason: `找不到未收尾的任务 ${taskId}` }
-    if (graph.sessionId && sessionId && graph.sessionId !== sessionId) {
+    if (!graph.sessionId || graph.sessionId !== sessionId) {
       return { ok: false, reason: '只有创建这张任务图的会话能更新它（单写者）' }
     }
     const clipped = clipText(text, TASK_DONE_TEXT_MAX)
@@ -2327,7 +2611,7 @@ export class MemoryStore {
     if (memoryId) {
       const m = this.memories.get(String(memoryId))
       if (!m) return { ok: false, reason: `memoryId ${memoryId} 不存在` }
-      if (!(m.tags || []).includes(`${TASK_TAG_PREFIX}${taskId}`)) {
+      if (!tagMatches(m.tags, `${TASK_TAG_PREFIX}${taskId}`)) {
         return { ok: false, reason: `memoryId ${memoryId} 不属于任务 ${taskId}` }
       }
       id = m.id
@@ -2348,10 +2632,11 @@ export class MemoryStore {
    * 只存 `{id, why?}`：外部性/作废状态读时从记忆现取，**不复制**。
    */
   async citeTaskMemories({ taskId, ids = [], why = '', sessionId = null } = {}) {
+    if (taskInputHasSecrets(arguments[0])) return { ok: false, reason: '任务输入疑似含凭据，请脱敏后重试' }
     await this.ensureLoaded()
     const graph = this.findOpenTask(taskId)
     if (!graph) return { ok: false, reason: `找不到未收尾的任务 ${taskId}` }
-    if (graph.sessionId && sessionId && graph.sessionId !== sessionId) {
+    if (!graph.sessionId || graph.sessionId !== sessionId) {
       return { ok: false, reason: '只有创建这张任务图的会话能更新它（单写者）' }
     }
     const list = [...new Set((Array.isArray(ids) ? ids : []).map((x) => String(x || '').trim()).filter(Boolean))]
@@ -2395,12 +2680,27 @@ export class MemoryStore {
    * ★ V6-21：`open(图)` 的**读时投影**：目标/前序/已完成/依赖/重要结论/其他引用/分工。
    * 不复制结论正文 —— 结论就是带 `task:<id>` 标签的记忆，这里只列 id + summary。
    */
+  reviewEvidence(graph, records = this.memories) {
+    const review = graph.task.review
+    const decisions = [...records.values()]
+      .filter(m => m.kind === 'task-review-event' && m.graphId === graph.id && m.source !== 'deprecated' && !m.supersededBy &&
+        m.sessionId && m.sessionId === m.reviewEvent?.reviewerSessionId)
+      .map(m => m.reviewEvent).filter(e => e && e.planVersion === review.planVersion && e.reviewerSessionId === review.reviewerSessionId)
+    const approved = decisions.some(e => e.action === 'approve-plan') && !decisions.some(e => e.action === 'reject-plan')
+    const passed = gate => approved && gateAuthorized(review, gate.id) && decisions.some(e => e.action === 'verdict' && e.verdict === 'pass' &&
+      e.gateId === gate.id && e.submissionId === gate.submissionId &&
+      (!Object.hasOwn(e, 'reportId') || validReviewReport(records.get(e.reportId), e.reviewerSessionId, graph.task.id)))
+    return { approved, passed }
+  }
+
   renderTaskBrief(taskId) {
     const graph = this.findTaskGraph(taskId)
     if (!graph) return null
     const task = graph.task || {}
     const isOpen = (graph.tags || []).includes(TASK_OPEN_TAG)
-    const lines = [`任务 ${taskId}［${isOpen ? 'open' : 'closed'}］`, `目标：${task.goal || ''}`]
+    const status = task.reclaimedAt || (graph.tags || []).includes(TASK_EXPIRED_TAG) ? '未收尾（已归档）' : isOpen ? 'open' : 'closed'
+    const lines = [`任务 ${taskId}［${status}］`, `目标：${task.goal || ''}`]
+    if (task.checkpointOf) lines.push(`父任务：${task.checkpointOf.taskId} · 分工 ${task.checkpointOf.assign}`)
 
     if (Array.isArray(task.links) && task.links.length) {
       lines.push('', `前序（${task.links.length}）：`)
@@ -2439,7 +2739,7 @@ export class MemoryStore {
     }
 
     const members = [...this.memories.values()].filter(
-      (m) => m.id !== graph.id && (m.tags || []).includes(`${TASK_TAG_PREFIX}${taskId}`)
+      (m) => m.id !== graph.id && tagMatches(m.tags, `${TASK_TAG_PREFIX}${taskId}`)
     )
     const isArchive = (m) => Boolean(m.archiveOf) || (m.tags || []).includes('session-archive')
     const archives = members.filter(isArchive)
@@ -2488,20 +2788,44 @@ export class MemoryStore {
       lines.push('', '分工：')
       for (const a of task.assignments) {
         lines.push(
-          `- ${a.id}［${a.status}］${a.task}` +
+          `- ${a.id}［${a.status}］${a.task}` + taskCheckpointLabel(a) +
             (a.handoffId ? ` → handoff ${a.handoffId}` : '') +
             (a.note ? `（${a.note}）` : '')
         )
       }
     }
     if (task.review?.gates?.length) {
-      lines.push('', `评审计划：${task.review.planStatus}`)
+      const evidence = this.reviewEvidence(graph)
+      const planLabel = task.review.planStatus === 'approved' && !evidence.approved ? '待重审（缺有效批准记录）' : task.review.planStatus
+      lines.push('', `评审计划：${planLabel}`)
+      if (task.review.reviewerSessionId) lines.push(`指定评审：${task.review.reviewerSessionId}`)
+      if (Array.isArray(task.review.reviewerGateIds)) lines.push(`授权关卡：${task.review.reviewerGateIds.join('、')}`)
+      if (task.review.planVersion) lines.push(`计划版本：${task.review.planVersion}`)
       for (const g of task.review.gates) {
-        lines.push(reviewGateLine(g) + (g.criteria ? ` — ${g.criteria}` : ''))
+        lines.push(reviewGateLine(task.review, g, evidence.passed(g)) + (g.criteria ? ` — ${g.criteria}` : ''))
+        if (g.requiredEvidence?.length) lines.push(`  必需证据：${g.requiredEvidence.join('、')}`)
+        if (g.claims) lines.push(`  本次提交：${g.claims}`)
+        if (g.submissionId) lines.push(`  提交版本：${g.submissionId}`)
+        if (g.evidenceIds?.length) lines.push(`  证据引用：${g.evidenceIds.join('、')}`)
+        if (g.knownGaps?.length) lines.push(`  已知缺口：${g.knownGaps.join('、')}`)
+        if (g.failedCriteria?.length) lines.push(`  未达判据：${g.failedCriteria.join('、')}`)
+        if (g.missingEvidence?.length) lines.push(`  缺失证据：${g.missingEvidence.join('、')}`)
+        if (g.note) lines.push(`  裁决备注：${g.note}`)
+        const prior = g.previousRework
+        if (prior?.failedCriteria?.length) lines.push(`  上轮未达判据：${prior.failedCriteria.join('、')}`)
+        if (prior?.missingEvidence?.length) lines.push(`  上轮缺失证据：${prior.missingEvidence.join('、')}`)
+        if (prior?.note) lines.push(`  上轮返工备注：${prior.note}`)
       }
       if (task.review.note) lines.push(`评审备注：${task.review.note}`)
     }
-    if (task.notes) lines.push('', `备注：${task.notes}`)
+   if (task.notes) lines.push('', `备注：${task.notes}`)
+    const history = [...(task.reviewHistory || []), ...[...this.memories.values()]
+      .filter(m => m.kind === 'task-review-event' && m.graphId === graph.id).map(m => m.reviewEvent)]
+    if (history.length) {
+      lines.push('', `评审历史（${history.length}）：`)
+      for (const entry of history.slice(-10)) lines.push(`- ${entry.action} ${entry.verdict || ''} · ${entry.reviewerSessionId || '未署名'} · ${entry.submissionId || entry.planVersion || '未标版本'}` +
+        (entry.reportId ? ` · 报告 ${entry.reportId}` : ''))
+    }
     return lines.join('\n')
   }
 
@@ -2520,24 +2844,32 @@ export class MemoryStore {
    *     并在长期结论里明确写清"超时未收尾"，绝不假装它完成了。
    */
   async _archiveTask({ taskId, conclusion = '', newSummary = '', sessionId = null, mode = 'close', eventId = null, abandoned = false } = {}) {
+    if (taskInputHasSecrets(arguments[0])) return { ok: false, reason: '任务输入疑似含凭据，请脱敏后重试' }
     await this.ensureLoaded()
-    const graph = this.findOpenTask(taskId)
-    if (!graph) return { ok: false, reason: `找不到未收尾的任务 ${taskId}（可能已收尾或不存在）` }
-    if (mode !== 'expire' && graph.sessionId && sessionId && graph.sessionId !== sessionId) {
+    const currentGraph = this.findOpenTask(taskId)
+    if (!currentGraph) return { ok: false, reason: `找不到未收尾的任务 ${taskId}（可能已收尾或不存在）` }
+    const expectedVersion = currentGraph.version
+    const graph = structuredClone(currentGraph)
+    if (!graph.sessionId || graph.sessionId !== sessionId) {
       return { ok: false, reason: '只有创建这张任务图的会话能收尾它（单写者）' }
     }
     const task = graph.task
     const review = task?.review
     if (mode !== 'expire' && !abandoned && review) {
+      const evidence = this.reviewEvidence(graph)
       if (review.planStatus !== 'approved') {
         return {
           ok: false,
           reason: `评审计划尚未批准（当前 ${review.planStatus}）；先 approve-plan，或用 abandoned 明确放弃`,
           reviewPlanStatus: review.planStatus,
-          blockedGates: reviewBlockedGates(task),
+          blockedGates: reviewBlockedGates(task, evidence),
         }
       }
-      const blocked = reviewBlockedGates(task)
+      if (!evidence.approved) {
+        return { ok: false, reason: '当前计划缺少有效的独立批准记录；请修订并重新评审',
+          blockedGates: reviewBlockedGates(task, evidence) }
+      }
+      const blocked = reviewBlockedGates(task, evidence)
       if (blocked.length) {
         return {
           ok: false,
@@ -2553,7 +2885,7 @@ export class MemoryStore {
     // 任务收尾优先挂在任务已有的事件下；没有事件才新建。
     const isTaskEvent = (m) =>
       m && m.source === 'autobiography' && autobiographyCategoryOf(m) === 'event' &&
-      (m.taskId === taskId || (m.tags || []).includes(tag) || m.origin?.taskId === taskId)
+      (m.taskId === taskId || tagMatches(m.tags, tag) || m.origin?.taskId === taskId)
     const taskEvents = [...this.memories.values()].filter(isTaskEvent)
       .sort((a, b) => (Number(b.occurredAt || b.createdAt) || 0) - (Number(a.occurredAt || a.createdAt) || 0))
     let targetEvent = null
@@ -2567,12 +2899,12 @@ export class MemoryStore {
       targetEvent = taskEvents[0] || null
     }
     const idleHours = Math.round((now - (task?.lastActivityAt || graph.createdAt || now)) / 3600000)
-    const members = [...this.memories.values()].filter((m) => m.id !== graph.id && (m.tags || []).includes(tag))
+    const members = [...this.memories.values()].filter((m) => m.id !== graph.id && tagMatches(m.tags, tag))
     const handoffIds = new Set((task.assignments || []).map((a) => a.handoffId).filter(Boolean))
     const handoffs = members.filter(
       (m) =>
         handoffIds.has(m.id) ||
-        (m.tags || []).some((t) => typeof t === 'string' && t.startsWith('assign:'))
+        (m.tags || []).some((t) => typeof t === 'string' && /^(assign)[:=][^\s:=]+$/.test(t))
     )
     for (const h of handoffs) handoffIds.add(h.id)
     const scratch = members.filter((m) => (m.tags || []).includes(TASK_SCRATCH_TAG) && !handoffIds.has(m.id))
@@ -2588,7 +2920,7 @@ export class MemoryStore {
       .filter((a) => {
         if (!a.handoffId) return false
         const h = this.memories.get(a.handoffId)
-        return !h || !(h.tags || []).includes(`assign:${a.id}`)
+        return !h || !tagMatches(h.tags, `assign:${a.id}`)
       })
       .map((a) => ({ id: a.id, handoffId: a.handoffId }))
 
@@ -2630,6 +2962,7 @@ export class MemoryStore {
     ]
     let resultRecord
     if (targetEvent) {
+      targetEvent = structuredClone(targetEvent)
       // 有事件：追加收尾段，不另造 task-result；longTermId 指向这条事件。
       targetEvent.detail = String(targetEvent.detail || '').trim()
         ? `${String(targetEvent.detail).trim()}\n\n${closureText}`
@@ -2673,7 +3006,6 @@ export class MemoryStore {
         dormIn: [],
         sessionId: graph.sessionId || null,
       }
-      this.memories.set(resultRecord.id, resultRecord)
     }
     // 图收尾：open→closed；成员转冷（permanent 除外）；closedAt 记录真实关闭时间。
     graph.tags = (graph.tags || []).map((t) => (t === TASK_OPEN_TAG ? TASK_CLOSED_TAG : t))
@@ -2683,15 +3015,20 @@ export class MemoryStore {
     graph.version += 1
     graph.recency = now
     if (graph.task) graph.task.closedAt = now
-    for (const m of [graph, ...members]) {
+    const archivedMembers = members.filter(m => m.id !== resultRecord.id && m.layer !== 'permanent').map(m => structuredClone(m))
+    for (const m of [graph, ...archivedMembers]) {
       if (m.layer === 'permanent') continue
       m.layer = 'cold'
       m.version += 1
     }
+    const requireReview = Boolean(!expired && !abandoned && review)
+    if (!(await this.save({ graph, expectedVersion, records: [resultRecord, ...archivedMembers], requireReview }))) {
+      return { ok: false, reason: '任务收尾冲突或存储忙，请重新打开任务图' }
+    }
     this.rebuildSelfTimeline()
     // ★ 默认丢弃 scratch：不可逆，所以在长期结论里**留了清单**（不是悄悄消失）
     for (const m of discarded) await this.delete(m.id)
-    await this.save()
+    const finalEvidence = review && this.reviewEvidence(graph)
     return {
       ok: true,
       taskId,
@@ -2708,7 +3045,10 @@ export class MemoryStore {
       doneCount: (task.done || []).length,
       usesCount: (task.uses || []).length,
       linksCount: (task.links || []).length,
-      review: review ? { planStatus: review.planStatus, gates: review.gates.map((g) => ({ id: g.id, status: g.status, verdict: g.verdict, reworkCount: g.reworkCount })) } : null,
+      review: review ? { planStatus: review.planStatus, gates: review.gates.map(g => {
+        const status = effectiveGateStatus(review, g, finalEvidence.passed(g))
+        return { id: g.id, status, verdict: status === '待重审' ? null : g.verdict, reworkCount: g.reworkCount }
+      }) } : null,
       abandoned: abandoned === true,
       ...(expired ? { expired: true, idleHours } : {}),
     }
@@ -2716,12 +3056,30 @@ export class MemoryStore {
 
   /** 正常收尾（主模型调用）：只接受创建图的会话。 */
   async closeTask(opts = {}) {
+    const refreshed = await this.refreshFromDisk()
+    if (!refreshed.ok) return { ok: false, reason: '无法核对最新任务图，未执行收尾' }
     return this._archiveTask({ ...opts, mode: 'close' })
   }
 
-  /** 超时强制归档（机制调用）：跳过所有者校验，结论里写清"超时未收尾"。 */
-  async expireTask({ taskId, conclusion = '' } = {}) {
-    return this._archiveTask({ taskId, conclusion, mode: 'expire' })
+ /** 超时强制归档（机制调用）：跳过所有者校验，结论里写清"超时未收尾"。 */
+  async expireTask({ taskId, now = Date.now(), maxOpenMs = 0 } = {}) {
+    await this.ensureLoaded()
+    const graph = this.findOpenTask(taskId)
+    if (!graph || now - (graph.task.lastActivityAt || graph.createdAt || 0) < maxOpenMs) return { ok: false }
+    const tag = `${TASK_TAG_PREFIX}${taskId}`
+    const missing = (graph.task.assignments || []).filter(a => a.status === 'pending' || !a.handoffId)
+      .map(({ id, task, status }) => ({ id, task, status }))
+    graph.tags = [...new Set([...graph.tags.filter(t => t !== TASK_OPEN_TAG), TASK_CLOSED_TAG, TASK_EXPIRED_TAG])]
+    graph.task.reclaimedAt = now
+    graph.version += 1
+    graph.detail = this.renderTaskGraph(graph.task)
+    for (const record of this.memories.values()) {
+      if (record === graph || !tagMatches(record.tags, tag) || record.layer === 'permanent') continue
+      record.layer = 'cold'
+      record.version += 1
+    }
+    await this.save()
+    return { ok: true, taskId, graphId: graph.id, expired: true, reclaimedAt: now, missing }
   }
 
   /**
@@ -2746,9 +3104,9 @@ export class MemoryStore {
     }
     const archived = []
     for (const s of stale) {
-      const r = await this._archiveTask({ taskId: s.taskId, mode: 'expire' })
+      const r = await this.expireTask({ taskId: s.taskId, now, maxOpenMs })
       if (r && r.ok) {
-        archived.push({ taskId: s.taskId, idleHours: s.idleHours, longTermId: r.longTermId, missing: r.missing })
+        archived.push({ taskId: s.taskId, idleHours: s.idleHours, graphId: r.graphId, reclaimedAt: r.reclaimedAt, missing: r.missing })
       }
     }
     return { scanned: stale.length, archived }

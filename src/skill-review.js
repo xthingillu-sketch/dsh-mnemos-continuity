@@ -289,7 +289,7 @@ export function extractRulePoints(content) {
  * 收集模型按自评提示写下的评价（tags 含 skill-feedback）。
  * 它们和用户信号走**同一座桥**：记忆带 (sessionId, createdAt) → 反查使用记录。
  */
-export function collectSelfReviews(memories, { sinceT = 0, skillNames = null } = {}) {
+export function collectSelfReviews(memories, { sinceT = 0, consumedAtBoundary = null, skillNames = null } = {}) {
   const out = []
   for (const m of memories || []) {
     if (!m) continue
@@ -297,7 +297,9 @@ export function collectSelfReviews(memories, { sinceT = 0, skillNames = null } =
     if (!tags.includes('skill-feedback')) continue
     if (m.source === 'deprecated') continue
     const t = m.createdAt ?? m.recency
-    if (typeof t !== 'number' || t <= sinceT) continue
+    if (typeof t !== 'number' || t < sinceT) continue
+    const id = typeof m.id === 'string' && m.id ? m.id : null
+    if (t === sinceT && (!id || !consumedAtBoundary || consumedAtBoundary.has(id))) continue
     const summary = String(m.summary || '')
     let skill = null
     if (skillNames && skillNames.size) {
@@ -308,7 +310,7 @@ export function collectSelfReviews(memories, { sinceT = 0, skillNames = null } =
         }
       }
     }
-    out.push({ t, session: m.sessionId ?? null, text: m.detail || m.summary || '', from: 'self', skill, selfDeclared: !!skill, summary })
+    out.push({ id, t, session: m.sessionId ?? null, text: m.detail || m.summary || '', from: 'self', skill, selfDeclared: !!skill, summary })
   }
   return out
 }
@@ -701,7 +703,23 @@ export async function runSkillReview(deps) {
   } catch (e) {
     onWarn(`预读自家技能名单失败（自评仍按会话归因）：${e?.message || e}`)
   }
-  const newSelfReviews = collectSelfReviews(memories, { sinceT: selfFrom, skillNames: ownSkillNames })
+  const persistedReceipts = Array.isArray(state.selfReviewReceipts) ? state.selfReviewReceipts : null
+  const receipts = new Map((persistedReceipts ?? [])
+    .filter(r => typeof r?.id === 'string' && r.id && Number.isFinite(r.t) && r.t >= selfFrom)
+    .map(r => [r.id, r.t]))
+  const newSelfReviews = collectSelfReviews(memories, { sinceT: selfFrom, skillNames: ownSkillNames,
+    consumedAtBoundary: persistedReceipts ? new Set([...receipts].filter(([, t]) => t === selfFrom).map(([id]) => id)) : null,
+  }).filter(r => !r.id || receipts.get(r.id) !== r.t)
+  const checkpointSelf = (deferredRows = []) => {
+    if (!newSelfReviews.length) return
+    const pending = new Set(deferredRows.map(f => f._selfRecord))
+    const next = deferredRows.length
+      ? Math.min(...deferredRows.map(f => f._selfRecord.id ? f._selfT : f._selfT - 1))
+      : newSelfReviews.reduce((max, r) => Math.max(max, r.t), selfFrom)
+    state.selfReviewT = Math.max(selfFrom, next)
+    for (const r of newSelfReviews) if (r.id && !pending.has(r)) receipts.set(r.id, r.t)
+    state.selfReviewReceipts = [...receipts].filter(([, t]) => t >= state.selfReviewT).map(([id, t]) => ({ id, t }))
+  }
   const usageGrew = usages.length > (state.usageCount || 0)
 
   // ---- 第三条证据：该用未用（miss）----
@@ -711,6 +729,20 @@ export async function runSkillReview(deps) {
   //   所以 miss 驱动的评审另有一道**机械闸门**（只许改 description）。
   // 消费靠时间水位：miss 不携带 revision（它针对描述，不是正文内容）。
   const missFrom = state.missT || 0
+  const savedMissReceipts = Array.isArray(state.missReceipts) ? state.missReceipts : null
+  const missReceipts = new Map((savedMissReceipts ?? [])
+    .filter(r => typeof r?.id === 'string' && r.id && Number.isFinite(r.t) && r.t >= missFrom)
+    .map(r => [r.id, r.t]))
+  const missId = row => typeof row.id === 'string' && row.id ? row.id : null
+  const checkpointMisses = (deferredRows = []) => {
+    if (!newMisses.length) return
+    const pending = new Set(deferredRows)
+    const next = deferredRows.length ? Math.min(...deferredRows.map(row => missId(row) ? row.t : row.t - 1))
+      : newMisses.reduce((latest, row) => Math.max(latest, row.t), missFrom)
+    state.missT = Math.max(missFrom, next)
+    for (const row of newMisses) if (missId(row) && !pending.has(row)) missReceipts.set(row.id, row.t)
+    state.missReceipts = [...missReceipts].filter(([, t]) => t >= state.missT).map(([id, t]) => ({ id, t }))
+  }
   const missBySkill = new Map()
   let newMisses = []
   let retrievalGaps = 0
@@ -721,7 +753,16 @@ export async function runSkillReview(deps) {
     } catch (e) {
       onWarn(`读取 miss 失败：${e.message}`)
     }
-    newMisses = all.filter((m) => m && typeof m.t === 'number' && m.t > missFrom)
+    const selectedIds = new Set()
+    newMisses = all.filter(row => {
+      if (!Number.isFinite(row?.t)) return false
+      const id = missId(row)
+      if (row.t < missFrom || (row.t === missFrom && (!savedMissReceipts || !id))) return false
+      if (!id) return true
+      if (missReceipts.has(id) || selectedIds.has(id)) return false
+      selectedIds.add(id)
+      return true
+    })
     for (const m of newMisses) {
       if (!m.skill) continue
       // ★ `model-ignored` 的含义是「描述没问题，是模型没做匹配」—— **不是技能的问题**。
@@ -755,7 +796,7 @@ export async function runSkillReview(deps) {
     if (!a && from === 'self' && item.selfDeclared && item.skill) {
       return {
         t: item.t, session: item.session, from, text: item.text, _idx: item._idx,
-        _selfT: item.t, skill: item.skill, revision: null, usageT: null,
+        _selfT: item.t, _selfRecord: item, skill: item.skill, revision: null, usageT: null,
         confidence: 'low', reason: 'self-declared-skill（无同会话使用记录，按 summary 前缀+tag 直引）',
         selfDeclared: true,
       }
@@ -764,7 +805,7 @@ export async function runSkillReview(deps) {
       unattr.push({ kind: from, t: item.t, session: item.session, reason: '同会话内找不到更早的技能使用' })
       return null
     }
-    return { t: item.t, session: item.session, from, text: item.text, _idx: item._idx, _selfT: from === 'self' ? item.t : undefined, ...a }
+    return { t: item.t, session: item.session, from, text: item.text, _idx: item._idx, _selfT: from === 'self' ? item.t : undefined, _selfRecord: from === 'self' ? item : undefined, ...a }
   }
   for (const s of newSignals) {
     const f = attributeOne(s, 'user')
@@ -844,11 +885,9 @@ export async function runSkillReview(deps) {
   // 只有使用、没有可归因的反馈、也没有该用未用的判定 → 不评审（沉默 ≠ 满意），但仍要落盘水位
   if (allSkills.length === 0) {
     state.signalCount = signals.length
-    state.selfReviewT = newSelfReviews.length
-      ? Math.max(state.selfReviewT || 0, ...newSelfReviews.map((r) => r.t))
-      : state.selfReviewT
+    checkpointSelf()
     state.usageCount = usages.length
-    state.missT = newMisses.length ? Math.max(missFrom, ...newMisses.map((m) => m.t)) : missFrom
+    checkpointMisses()
     await saveReviewState(stateFile, state)
     return {
       step: 'usage-only',
@@ -867,7 +906,7 @@ export async function runSkillReview(deps) {
   const results = []
   let reviews = 0
   const deferred = new Set() // 被推迟的技能（其反馈/miss 不能消费）
-  const deferredMissT = []
+  const deferredMisses = []
 
   for (const name of allSkills) {
     const fbs = bySkill.get(name) ?? []
@@ -885,7 +924,7 @@ export async function runSkillReview(deps) {
     } catch (e) {
       results.push({ skill: name, step: 'missing-skill', reason: `读不到 SKILL.md：${e.code || e.message}` })
       deferred.add(name)
-      if (missList.length) deferredMissT.push(...missList.map((m) => m.t))
+      deferredMisses.push(...missList)
       continue
     }
 
@@ -901,7 +940,7 @@ export async function runSkillReview(deps) {
     if (reviews >= maxPerCycle) {
       // ★ 推迟：不评审，且**不消费**它的证据（水位会退回）
       deferred.add(name)
-      if (missList.length) deferredMissT.push(...missList.map((m) => m.t))
+      deferredMisses.push(...missList)
       results.push({ skill: name, step: 'deferred', reason: `本轮已达评审上限 ${maxPerCycle}` })
       continue
     }
@@ -909,6 +948,18 @@ export async function runSkillReview(deps) {
     // ★★ 同一批证据已判过 no-change → 跳过（不花 LLM、不重复产出近似的长判词）。
     //   指纹涵盖 mode/revision/反馈序号/miss 时间：任何一项变了都会重新评审。
     const batchFp = batchFingerprint({ mode, revision, feedback: valid, misses: missList })
+    const previousRetry = st.retry?.batchFp === batchFp ? st.retry : null
+    const now = deps.now ?? Date.now
+    if (previousRetry && now() < previousRetry.nextAt) {
+      deferred.add(name)
+      deferredMisses.push(...missList)
+      results.push({ skill: name, mode, step: 'retry-backoff', reason: previousRetry.reason, nextAt: previousRetry.nextAt })
+      continue
+    }
+    const recordRetry = reason => {
+      const attempts = Math.min(7, (previousRetry?.attempts ?? 0) + 1)
+      st.retry = { batchFp, reason, attempts, nextAt: now() + Math.min(3600000, 60000 * 2 ** (attempts - 1)) }
+    }
     if (st.noChangeFp && st.noChangeFp === batchFp && st.noChangeRev === revision) {
       cached += 1
       results.push({
@@ -922,12 +973,13 @@ export async function runSkillReview(deps) {
 
     if (!llm) {
       deferred.add(name)
-      if (missList.length) deferredMissT.push(...missList.map((m) => m.t))
+      deferredMisses.push(...missList)
       results.push({ skill: name, step: 'no-llm', reason: '未挂载 LLM 服务', mode })
       continue
     }
 
     reviews++
+    delete st.retry
 
     // 相关记忆（简单策略：按技能名召回）
     let memTexts = []
@@ -953,7 +1005,8 @@ export async function runSkillReview(deps) {
       rev = parseJsonReply(reply)
     } catch (e) {
       deferred.add(name)
-      if (missList.length) deferredMissT.push(...missList.map((m) => m.t))
+      deferredMisses.push(...missList)
+      recordRetry('review-error')
       results.push({ skill: name, step: 'review-error', reason: e.message, mode })
       continue
     }
@@ -964,12 +1017,13 @@ export async function runSkillReview(deps) {
       //   与上面的 catch 分支同构：这批证据**不算判过**、不写 noChangeFp（下一周期会重试），
       //   只留一条 parse-error 历史（带截断的回复开头），便于事后看模型到底回了什么。
       deferred.add(name)
-      if (missList.length) deferredMissT.push(...missList.map((m) => m.t))
+      deferredMisses.push(...missList)
       const why = rev === null ? '评审回复不是可解析的 JSON' : '评审回复形状不对（缺 change 布尔）'
       await appendJsonl(historyFileFor(skillDir), {
         t: Date.now(), skill: name, revision, verdict: 'parse-error', mode,
         reason: why, replyHead, feedback: valid.length, misses: missList.length,
       })
+      recordRetry('review-error')
       results.push({ skill: name, step: 'review-error', mode, reason: why, replyHead })
       continue
     }
@@ -1051,7 +1105,8 @@ export async function runSkillReview(deps) {
       verdict = parseJsonReply(reply)
     } catch (e) {
       deferred.add(name)
-      if (missList.length) deferredMissT.push(...missList.map((m) => m.t))
+      deferredMisses.push(...missList)
+      recordRetry('verify-error')
       results.push({ skill: name, step: 'verify-error', mode, reason: e.message })
       continue
     }
@@ -1062,12 +1117,13 @@ export async function runSkillReview(deps) {
       //   设施失败不消费证据、不写 rejected —— 否则这批 feedback/回归用例会被一次坏回复吃掉，
       //   而且历史会记成"验证者说不行"，与事实不符。
       deferred.add(name)
-      if (missList.length) deferredMissT.push(...missList.map((m) => m.t))
+      deferredMisses.push(...missList)
       const why = verdict === null ? '验证回复不是可解析的 JSON' : '验证回复形状不对（缺 pass 布尔）'
       await appendJsonl(historyFileFor(skillDir), {
         t: Date.now(), skill: name, revision, verdict: 'verify-error', mode,
         reason: why, replyHead: verifyHead, feedback: valid.length, misses: missList.length,
       })
+      recordRetry('verify-error')
       results.push({ skill: name, step: 'verify-error', mode, reason: why, replyHead: verifyHead })
       continue
     }
@@ -1078,7 +1134,7 @@ export async function runSkillReview(deps) {
     //   在此之前（解析失败/调用抛错）不许落 feedback/regression：那等于把设施故障记成实质判定。
     // 归因结果留档（供审计）
     for (const f of valid) {
-      await appendJsonl(feedbackFile, { t: Date.now(), ...f, _idx: undefined, _selfT: undefined })
+      await appendJsonl(feedbackFile, { t: Date.now(), ...f, _idx: undefined, _selfT: undefined, _selfRecord: undefined })
     }
     // 回归用例入库（只增不减）
     await appendJsonl(regressionFileFor(skillDir), { t: Date.now(), kind: 'counter', scenario: rev.counterexample, revision })
@@ -1141,13 +1197,10 @@ export async function runSkillReview(deps) {
   // ---- 水位：只推进到"未被推迟"的位置 ----
   const deferredIdx = attributed.filter((f) => deferred.has(f.skill) && f.from === 'user').map((f) => f._idx)
   state.signalCount = deferredIdx.length ? Math.min(...deferredIdx) : signals.length
-  const deferredSelf = attributed.filter((f) => deferred.has(f.skill) && f.from === 'self').map((f) => f._selfT)
-  const maxSelf = newSelfReviews.length ? Math.max(...newSelfReviews.map((r) => r.t)) : selfFrom
-  state.selfReviewT = deferredSelf.length ? Math.min(...deferredSelf) : maxSelf
+  checkpointSelf(attributed.filter(f => deferred.has(f.skill) && f.from === 'self'))
   state.usageCount = usages.length
   // miss 的时间水位：只推进到"未被推迟"的位置（与信号水位同样的纪律）
-  const maxMissT = newMisses.length ? Math.max(missFrom, ...newMisses.map((m) => m.t)) : missFrom
-  state.missT = deferredMissT.length ? Math.min(...deferredMissT) : maxMissT
+  checkpointMisses(deferredMisses)
 
   state.pending = prunePendingLedger(state.pending)
   await saveReviewState(stateFile, state)
@@ -1434,7 +1487,7 @@ async function createSkillInner(deps, input) {
       }
     }
     // 有来源格式 ≠ 来源存在：宿主给了会话日志时，按 seq 去核对。
-    refSource = { ...resolveSourceRef(src, { session }), ref: src }
+    refSource = { ...await resolveSourceRef(src, { session }), ref: src }
     if (refSource.exists === false) {
       return {
         ok: false,
@@ -1617,4 +1670,3 @@ async function createSkillInner(deps, input) {
   // 写回关闭 → 暂存，不进技能目录
   return stageProposal('proposed')
 }
-

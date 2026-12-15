@@ -1,0 +1,27 @@
+{
+  "name": "ollama_installed_and_running",
+  "revision": 1,
+  "source": "ollama",
+  "purpose": "Ollama 模型对照｜分别列出本机已安装和当前已加载的模型。",
+  "alternative": "只查安装列表用 ollama.models；只查已加载用 ollama.running。",
+  "tags": [
+    "Ollama",
+    "本机模型",
+    "模型状态",
+    "已安装",
+    "运行中"
+  ],
+  "inputs": [],
+  "steps": [
+    [
+      "installed",
+      "models",
+      "已安装模型"
+    ],
+    [
+      "running",
+      "running",
+      "当前已加载模型"
+    ]
+  ]
+}

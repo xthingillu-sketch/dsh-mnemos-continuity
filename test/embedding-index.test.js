@@ -37,7 +37,7 @@ test('persists only new content, reopens without inference, leaves legacy unchan
   assert.equal(calls.length, 4)
 })
 
-test('cold and incomplete scans do not embed; hot scan computes only query', async () => {
+test('cold scan skips embedding and partially warm scan embeds only the query', async () => {
   const { calls, open } = await fixture()
   const index = open()
   const item = (id, summary, extra = {}) => ({ id, summary, ...extra })
@@ -52,12 +52,30 @@ test('cold and incomplete scans do not embed; hot scan computes only query', asy
   const found = await searchAssociative(memories, '查询', options)
   assert.equal(found.mode, 'embedding')
   assert.equal(found.embeddingError, null)
+  assert.deepEqual(found.vectorCoverage, { covered: 2, total: 2 })
   assert.deepEqual(calls, [['第一句。', '第二句。'], ['查询']])
   memories.push(item('new', '新增句。'))
-  await assert.rejects(searchAssociative(memories, '查询', { ...options, fallback: false }), /warming/)
-  assert.equal(calls.length, 2)
+  const partial = await searchAssociative(memories, '新增句', { ...options, fallback: false, relevantTop: 5 })
+  assert.equal(partial.mode, 'embedding')
+  assert.deepEqual(partial.vectorCoverage, { covered: 2, total: 3 })
+  assert.ok(partial.items.some(item => item.id === 'one'))
+  assert.ok(partial.items.some(item => item.id === 'new'))
+  assert.deepEqual(calls.slice(2), [['新增句']])
   await index.warm(collectAssociativeSentences(memories))
   assert.deepEqual(calls.at(-1), ['新增句。'])
+})
+
+test('zero compatible vectors use full mechanical fallback and retain coverage data', async () => {
+  const memories = [{ id: 'one', summary: '检索测试。' }]
+  const embedder = { corpusVectors: texts => new Map([...texts].map(text => [text, [1]])), embedQuery: async () => [1, 0] }
+  const options = { mode: 'embedding', embedder }
+  const expected = await searchAssociative(memories, '检索测试')
+  const actual = await searchAssociative(memories, '检索测试', options)
+  assert.equal(actual.mode, 'mechanical')
+  assert.equal(actual.embeddingError, 'embedding corpus incompatible')
+  assert.deepEqual(actual.vectorCoverage, { covered: 0, total: 1 })
+  assert.deepEqual(actual.items, expected.items)
+  await assert.rejects(searchAssociative(memories, '检索测试', { ...options, fallback: false }), /corpus incompatible/)
 })
 
 test('concurrent immutable batches reopen together; corrupt and pending files are ignored', async () => {

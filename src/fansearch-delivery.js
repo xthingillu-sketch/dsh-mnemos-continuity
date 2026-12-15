@@ -1,8 +1,26 @@
 import { performance } from 'node:perf_hooks'
 import { formatAssociativeHint } from './fansearch.js'
+import { redactSecrets } from './secret-patterns.js'
+
+export function classifyActionTitle(value) {
+  const title = redactSecrets(value).replace(/\s+/g, " ").trim().slice(0, 160)
+  const kind = !title ? "empty" : /^(run code|execute command|运行代码|执行命令|查看结果)[。.!！]?$/iu.test(title) ? "generic" : "specific"
+  return { title, kind }
+}
+
+function actionTitle(exec) {
+  if (exec.name !== 'run_code') return ''
+  let args = exec.arguments
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args) } catch { return '' }
+  }
+  if (typeof args?.description !== 'string') return ''
+  const { title, kind } = classifyActionTitle(args.description)
+  return kind === "specific" ? title : ""
+}
 
 /** Background retrieval. The result hook only consumes ready data, never a Promise. */
-export function createFansearchDelivery({ mode, state, search, embedder, timeoutMs = 20_000, onShadow, onError }) {
+export function createFansearchDelivery({ mode, state, search, embedder, intentEnabled = true, timeoutMs = 20_000, onShadow, onError }) {
   const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 2_147_483_647) : 20_000
   const pending = new Map()
   const ready = new Map()
@@ -20,12 +38,12 @@ export function createFansearchDelivery({ mode, state, search, embedder, timeout
     try { onError?.(error) } catch { /* diagnostics cannot affect delivery */ }
   }
 
-  async function run(sid, query, exclude, controller) {
+  async function run(query, userIntent, exclude, controller) {
     const started = performance.now()
     let mechanical
     const fallback = () => mechanical ??= Promise.resolve().then(() => {
       if (disposed) return null
-      return search(query, { exclude, mode: 'mechanical' })
+      return search(query, { exclude, userIntent, mode: 'mechanical' })
     }).catch(error => { report(error); return null })
     if (mode === 'shadow' || (mode === 'embedding' && degraded)) void fallback()
     if (mode === 'mechanical') return fallback()
@@ -44,7 +62,7 @@ export function createFansearchDelivery({ mode, state, search, embedder, timeout
       timer = setTimeout(() => controller.abort(new Error('embedding deadline exceeded')), budget)
       const candidate = await Promise.race([
         cancellation,
-        Promise.resolve().then(() => search(query, { exclude, mode: 'embedding', embedder, signal: controller.signal, fallback: false })),
+        Promise.resolve().then(() => search(query, { exclude, userIntent, mode: 'embedding', embedder, signal: controller.signal, fallback: false })),
       ])
       if (performance.now() - started >= budget) throw new Error('embedding deadline exceeded')
       if (candidate?.mode !== 'embedding') throw new Error(candidate?.embeddingError || 'embedding query unavailable')
@@ -65,7 +83,7 @@ export function createFansearchDelivery({ mode, state, search, embedder, timeout
     if (mode === 'shadow' && onShadow) {
       // Recording both routes is independent of ready-queue publication.
       void fallback().then(shadow => {
-        if (!disposed) return onShadow({ sessionId: sid, query, primary: selected, shadow,
+        if (!disposed) return onShadow({ primary: selected, shadow,
           elapsedMs: Math.round(performance.now() - started), embeddingError })
       }).catch(report)
     }
@@ -75,15 +93,17 @@ export function createFansearchDelivery({ mode, state, search, embedder, timeout
   function start(exec) {
     if (disposed || !carrier(exec)) return
     const sid = exec.agent.session.id
-    if (pending.has(sid) || !state.shouldScan(sid)) return
-    const query = state.queryFor(sid, exec.arguments)
+    const title = intentEnabled ? actionTitle(exec) : ''
+    if (pending.has(sid) || !state.shouldScan(sid, { title })) return
+    const query = redactSecrets(state.queryFor(sid, title, { includeUserIntent: intentEnabled }))
+    const userIntent = intentEnabled ? redactSecrets(state.userIntentFor(sid)) : ''
     const exclude = state.seenFor(sid)
     for (const id of ready.get(sid)?.keys() ?? []) exclude.add(id)
     const controller = new AbortController()
     state.markScanned(sid)
     // Defer even synchronous local scoring out of the pre/post hook stack.
     const handle = setImmediate(() => {
-      void run(sid, query, exclude, controller).then(result => {
+      void run(query, userIntent, exclude, controller).then(result => {
         if (disposed || !result?.items?.length) return
         let queue = ready.get(sid)
         if (!queue) ready.set(sid, queue = new Map())

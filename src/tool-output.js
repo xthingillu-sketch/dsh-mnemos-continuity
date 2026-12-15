@@ -64,6 +64,12 @@ export const TOOL_OUTPUT_SPECS = {
       },
     },
   },
+  mnemos_service: { type: 'object', required: ['ok'], properties: {
+    ok: bool(), code: str(), service: str(), originService:str(), originTool:str(), tool: str(), version: str(), source: str(), nextOffset: num(),
+    reason:str(),nextAction:str(),canRequestOnce:bool(),failedStep:str(),outcome:str(),checkpoint:str(),statsWarning:str(),steps:arr({type:'object',additionalProperties:true}),
+    identity: {type:'object',properties:{provider:str(),subject:str(),expectedSubject:str(),displayName:str(),verifiedAt:num(),basis:str(),requirement:str(),authentication:str(),selectedAccount:str(),actualAccount:str(),accountOptions:arr(str())}},
+    items: arr({ type: 'object', additionalProperties: true }), result: {},
+  } },
   mnemos_validate: {
     type: 'object',
     required: ['validated'],
@@ -189,6 +195,8 @@ export const TOOL_OUTPUT_SPECS = {
       blockedGates: arr({ type: 'object', properties: { id: str(), stage: str(), status: str() } }),
     },
   },
+  mnemos_task_handoff: { type: 'object', required: ['ok'],
+    properties: { ok: bool(), reason: str(), taskId: str(), assign: str(), handoffId: str(), childGraphId: str() } },
   mnemos_task_update: {
     type: 'object',
     required: ['ok'],

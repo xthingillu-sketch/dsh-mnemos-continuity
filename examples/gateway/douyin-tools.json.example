@@ -1,0 +1,168 @@
+[
+  {
+    "name": "douyin_hot",
+    "description": "抖音实时热榜与热点编号，不含视频列表",
+    "params": {
+      "limit": {
+        "type": "integer",
+        "required": false,
+        "description": "条数，1–20"
+      }
+    },
+    "risk": "read",
+    "auth": "required",
+    "returns": "抖音外部数据，仅返回必要字段；长列表可能截断"
+  },
+  {
+    "name": "douyin_hot_videos",
+    "description": "按抖音热点编号或热词查关联视频，不做普通搜索",
+    "params": {
+      "sentence_id": {
+        "type": "string",
+        "required": false,
+        "description": "热点编号"
+      },
+      "word": {
+        "type": "string",
+        "required": false,
+        "description": "热词，与编号二选一"
+      },
+      "num": {
+        "type": "integer",
+        "required": false,
+        "description": "条数，1–20"
+      }
+    },
+    "risk": "read",
+    "auth": "required",
+    "returns": "抖音外部数据，仅返回必要字段；长列表可能截断"
+  },
+  {
+    "name": "douyin_search",
+    "description": "按关键词搜索抖音视频，不读取推荐流",
+    "params": {
+      "keyword": {
+        "type": "string",
+        "required": true,
+        "description": "关键词"
+      },
+      "num": {
+        "type": "integer",
+        "required": false,
+        "description": "条数，1–20"
+      },
+      "order": {
+        "type": "string",
+        "required": false,
+        "description": "综合、视频、最新或点赞排序",
+        "enum": [
+          "general",
+          "video",
+          "latest",
+          "like"
+        ]
+      }
+    },
+    "risk": "read",
+    "auth": "required",
+    "returns": "抖音外部数据，仅返回必要字段；长列表可能截断"
+  },
+  {
+    "name": "douyin_feed",
+    "description": "读取抖音首页推荐视频，可能影响推荐记录",
+    "params": {
+      "num": {
+        "type": "integer",
+        "required": false,
+        "description": "条数，1–20"
+      },
+      "scrolls": {
+        "type": "integer",
+        "required": false,
+        "description": "滚动次数，1–6"
+      }
+    },
+    "risk": "read",
+    "auth": "required",
+    "returns": "抖音外部数据，仅返回必要字段；长列表可能截断"
+  },
+  {
+    "name": "douyin_video",
+    "description": "按作品 ID 取抖音视频详情，不取评论",
+    "params": {
+      "aweme_id": {
+        "type": "string",
+        "required": true,
+        "description": "数字作品 ID，不填链接"
+      }
+    },
+    "risk": "read",
+    "auth": "required",
+    "returns": "抖音外部数据，仅返回必要字段；长列表可能截断"
+  },
+  {
+    "name": "douyin_comments",
+    "description": "按作品 ID 查看抖音公开评论，不发评论",
+    "params": {
+      "aweme_id": {
+        "type": "string",
+        "required": true,
+        "description": "数字作品 ID，不填链接"
+      },
+      "num": {
+        "type": "integer",
+        "required": false,
+        "description": "条数，1–20"
+      }
+    },
+    "risk": "read",
+    "auth": "required",
+    "returns": "抖音外部数据，仅返回必要字段；长列表可能截断"
+  },
+  {
+    "name": "douyin_check_reply",
+    "description": "核对指定评论下已发出的回复，不发送",
+    "params": {
+      "aweme_id": {
+        "type": "string",
+        "required": true,
+        "description": "数字作品 ID，不填链接"
+      },
+      "parent_cid": {
+        "type": "string",
+        "required": true,
+        "description": "父评论 ID"
+      },
+      "text": {
+        "type": "string",
+        "required": true,
+        "description": "待核对的回复内容"
+      }
+    },
+    "risk": "read",
+    "auth": "required",
+    "returns": "抖音外部数据，仅返回必要字段；长列表可能截断"
+  },
+  {
+    "name": "douyin_my_posts",
+    "description": "按天数取本人抖音作品列表，不查他人",
+    "params": {
+      "days": {
+        "type": "integer",
+        "required": false,
+        "description": "天数，1–30"
+      }
+    },
+    "risk": "read",
+    "auth": "required",
+    "returns": "抖音外部数据，仅返回必要字段；长列表可能截断"
+  },
+  {
+    "name": "douyin_whoami",
+    "description": "核对当前客户端与登记抖音号是否相符，不返回个人资料",
+    "params": {},
+    "risk": "read",
+    "auth": "required",
+    "returns": "抖音外部数据，仅返回必要字段；长列表可能截断"
+  }
+]

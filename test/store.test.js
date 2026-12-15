@@ -29,14 +29,7 @@ import { editDistance, nearestToolName, detectUnknownTool, buildUnknownToolGuida
 import { makeStuckDetector, callKey, isFailed, buildStuckHint, buildSkillProposalHint, findLastFailureSeq } from '../src/stuck-detector.js'
 import { parseSourceRef, resolveSourceRef, formatSourceRef, SOURCE_REF_FORMAT_HINT, COUNTEREXAMPLE_PARAM_DESCRIPTION } from '../src/skill-source-ref.js'
 import { PROPOSE_SKILL_DESCRIPTION, renderProposeSkillResult } from '../src/skill-propose-text.js'
-import {
-  makeCompactionSnapshot, extractShadowedFacts, derivedMessage, nodeText, isToolFailure,
-  toolNameForCall, matchNegative, clip, firstLine, firstMeaningfulLine, INJECTED_MARKER_PREFIXES,
-  truncateWithOmission, buildFallbackText,
-  buildSnapshotSummary, NEGATIVE_CONCLUSION_PATTERNS, buildFoldNotice,
-  COMPACTION_SNAPSHOT_TAG, COMPACTION_SNAPSHOT_EVENTS, COMPACTION_SUMMARY_EVENT, SNAPSHOT_TEXT_CHARS,
-  MAX_SNAPSHOTS_PER_SESSION, MAX_ITEMS_PER_CLASS, pruneCompactionSnapshots, SNAPSHOT_TTL_MS,
-} from '../src/compaction-snapshot.js'
+import {nodeText,isToolFailure} from '../src/session-event.js'
 import { plain } from '../src/plain-text.js'
 import { acquireLock, probeLock, isStaleLock, lockBody, lockPathFor } from '../src/store-lock.js'
 // ★ F-15：形状真相源 + 纯构造函数（都是无宿主依赖的模块，所以这里 import 得到 ——
@@ -49,7 +42,7 @@ import {
   rememberResult, recallResult, validateResult, curationResult, constitutionResult, deleteResult,
   deprecateResult, dormantResult, openResult, consolidateResult, heartbeatResult,
   maintenanceListResult, toggleResult, proposeSkillResult,
-  taskOpenResult, taskGateResult, taskUpdateResult, taskCloseResult, taskDoneResult, taskCiteResult,
+  taskOpenResult, taskGateResult, taskHandoffResult, taskUpdateResult, taskCloseResult, taskDoneResult, taskCiteResult,
 } from '../src/tool-results.js'
 import { promises as fs, existsSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -148,6 +141,11 @@ console.log('== 4b. 双语 tag：token 匹配 + 旧 tag/系统 tag 兼容 ==')
   assert(old.some((m) => m.id === sys.id), '系统 tag 仍按原 tag 精确命中')
   const wrong = store.recall({ tags: ['task'], limit: 50 })
   assert(!wrong.some((m) => m.id === sys.id), 'task 不应误命中 task-graph（不拆 hyphen）')
+  const legacy = await store.remember({ summary: '历史交接', content: '历史交接正文', tags: ['task:LegacyCase', 'assign:step'] })
+  store.memories.get(legacy.id).tags = ['task=LegacyCase', 'assign=step']
+  assert(store.recall({ taskId: 'LegacyCase', tags: ['assign:step'] }).some(m => m.id === legacy.id), '精确召回兼容旧任务和分工标签')
+  assert(!store.recall({ taskId: 'legacycase' }).some(m => m.id === legacy.id), '历史任务 ID 区分大小写')
+  assert(store.memories.get(legacy.id).tags.includes('task=LegacyCase'), '读取兼容不改写旧标签')
 }
 
 console.log('== 5. 取详情（两段式第二段）==')
@@ -975,6 +973,8 @@ const sr = collectSelfReviews(mems)
 assert(sr.length === 2, '只按 skill-feedback 标签收集（不要求技能名 —— 归因靠桥）')
 assert(sr[0].text === '不好用' && sr[0].session === 'S1', '带出文本与会话')
 assert(collectSelfReviews(mems, { sinceT: 20 }).length === 1, 'sinceT 过滤掉旧的')
+const tiedReviews = ['done', 'late'].map(id => ({ id, createdAt: 20, tags: ['skill-feedback'], summary: id }))
+assert(collectSelfReviews(tiedReviews, { sinceT: 20, consumedAtBoundary: new Set(['done']) }).map(r => r.id).join() === 'late', '同毫秒的未消费自评可按 ID 续读')
 assert(collectSelfReviews(mems).every((x) => x.from === 'self'), '标记来源为 self')
 {
   const declared = collectSelfReviews([
@@ -1104,7 +1104,11 @@ assert((await rd(c4.d)) === ORIG, '回归门不过：技能文件未动')
     assert(typeof histp.find((h) => h.verdict === 'parse-error')?.replyHead === 'string',
       '★ parse-error 留了截断的回复开头，便于查"模型到底回了什么"')
 
-    const p2 = await runSkillReview(cp.deps)
+    const retry = stp.skills.demorv.retry
+    assert(retry?.reason === 'review-error' && retry.attempts === 1, '失败原因与退避期限写入状态')
+    const held = await runSkillReview({ ...cp.deps, now: () => retry.nextAt - 1 })
+    assert(held.results?.[0]?.step === 'retry-backoff', '重载后未到期限不调用模型')
+    const p2 = await runSkillReview({ ...cp.deps, now: () => retry.nextAt })
     assert(p2.cached === 0 && p2.results?.[0]?.step === 'no-change',
       `★★ 下一轮同一批证据必须重评（实测 cached=${p2.cached} / ${p2.results?.[0]?.step}）—— 坏回复不许消费证据`)
   }
@@ -1118,7 +1122,7 @@ assert((await rd(c4.d)) === ORIG, '回归门不过：技能文件未动')
 
   // ④ 验证者坏回复：不写 rejected、不消费 feedback / regression
   {
-    const cv = await rvCase('verify-parse-error', { replies: [GOOD_REVIEW, '不是 JSON'] })
+    const cv = await rvCase('verify-parse-error', { replies: [GOOD_REVIEW, '不是 JSON', GOOD_REVIEW, GOOD_VERIFY] })
     const v1 = await runSkillReview(cv.deps)
     assert(v1.results[0].step === 'verify-error',
       `★★ [V6-03] 验证者坏回复 → verify-error（实测 ${v1.results[0].step}）`)
@@ -1130,6 +1134,18 @@ assert((await rd(c4.d)) === ORIG, '回归门不过：技能文件未动')
     const histv = (await fs.readFile(path.join(cv.d, 'history.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l))
     assert(histv.some((h) => h.verdict === 'verify-error') && !histv.some((h) => h.verdict === 'rejected'),
       '★ 历史记 verify-error，不冒充 rejected')
+    const stateFile = cv.deps.stateFile
+    const afterFailure = JSON.parse(await fs.readFile(stateFile, 'utf8'))
+    const retry = afterFailure.skills.demorv.retry
+    assert(retry?.reason === 'verify-error' && afterFailure.signalCount === 0, '验证失败保留证据并记录退避原因')
+    let blockedCalls = 0
+    const held = await runSkillReview({ ...cv.deps, now: () => retry.nextAt - 1,
+      llm: { stream() { blockedCalls++; throw new Error('unexpected model call') } } })
+    assert(held.results?.[0]?.step === 'retry-backoff' && blockedCalls === 0, '验证退避期限前不调用模型')
+    const resumed = await runSkillReview({ ...cv.deps, now: () => retry.nextAt })
+    const afterSuccess = JSON.parse(await fs.readFile(stateFile, 'utf8'))
+    assert(resumed.results?.[0]?.step === 'proposed' && afterSuccess.signalCount === 1 && !afterSuccess.skills.demorv.retry,
+      '验证重试成功后消费原证据并清除退避')
   }
 }
 
@@ -1196,6 +1212,38 @@ const c9 = await rvCase('deferred2', { replies: [GOOD_REVIEW, GOOD_VERIFY], maxP
 await runSkillReview(c9.deps)
 const st9 = JSON.parse(await fs.readFile(path.join(c9.root, 'state.json'), 'utf8'))
 assert(st9.signalCount === 0, '★ 再来一轮仍为 0：反馈确实没被消费')
+
+{
+  const c = await rvCase('self-cursor-reload', { replies: [], signal: false, emptyUsage: true })
+  await fs.mkdir(path.join(c.root, 'other'), { recursive: true })
+  await fs.writeFile(path.join(c.root, 'other', 'SKILL.md'), ORIG.replace('name: demorv', 'name: other'), 'utf8')
+  const rows = new Map()
+  const add = (id, skill) => rows.set(id, { id, createdAt: 200, tags: ['skill-feedback', skill], summary: `${skill} ${id}` })
+  add('first', 'demorv')
+  add('deferred', 'other')
+  let calls = 0
+  const cycle = () => runSkillReview({ ...c.deps, maxPerCycle: 1, store: { ...fakeStore, memories: new Map(rows) },
+    llm: { async *stream() {
+      calls++
+      yield { type: 'text-delta', text: JSON.stringify({ change: false, reason: 'no change' }) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } },
+  })
+  const first = await cycle()
+  assert(first.results?.some(r => r.skill === 'other' && r.step === 'deferred'), '同毫秒反馈：第二项因限额延期')
+  const second = await cycle()
+  assert(second.results?.length === 1 && second.results[0].skill === 'other' && second.results[0].step === 'no-change' && calls === 2, '重载游标：只评延期项，不重评已消费项')
+  add('late', 'demorv')
+  const third = await cycle()
+  assert(third.results?.length === 1 && third.results[0].skill === 'demorv' && third.results[0].step === 'no-change' && calls === 3, '重载游标：同毫秒晚到的反馈仍能评审')
+  assert((await cycle()).step === 'idle' && calls === 3, '重载游标：消费后的反馈不再触发评审')
+  const persisted = JSON.parse(await fs.readFile(c.deps.stateFile, 'utf8'))
+  persisted.selfReviewReceipts = { invalid: true }
+  await fs.writeFile(c.deps.stateFile, JSON.stringify(persisted), 'utf8')
+  assert((await cycle()).step === 'idle' && calls === 3, '自评凭据格式损坏时保留旧时间游标，不阻断评审')
+  rows.set('fresh', { id: 'fresh', createdAt: 201, tags: ['skill-feedback', 'demorv'], summary: 'demorv fresh' })
+  assert((await cycle()).results?.[0]?.step === 'no-change' && calls === 4, '自评凭据格式损坏不阻止更新证据')
+}
 
 // ★★ 2026-10-17 修活锁：**不是本插件的技能**（宿主的 office-* 在 app.asar 里，改不了）
 //   不许进待评审队列 —— 否则 missing-skill → deferred → 水位被永久钉死 → 每 30 分钟重烧。
@@ -1293,6 +1341,7 @@ const mkLlm2 = (replies) => ({ stream: () => (async function* () { yield { type:
 // ★ F-10 夹具：会话对象按**宿主已核实的形状**造假（skill-source-ref.js 文件头）：
 //   `eventAt(seq)` 取日志下标（宿主就是 `return this.log[seq]`）、`seq` = 日志长度。
 const mkFakeSession = (id, events) => ({
+  readEvents: async (from, end) => events.slice(from, end),
   id,
   get seq() { return events.length },
   eventAt(seq) { return events[seq] },
@@ -1531,6 +1580,14 @@ console.log('== 66. 工具名未找到时的引导（本次 sensenova 实测暴�
 
   // 识别「未找到工具」
   assert(detectUnknownTool(unknownResult('x'), 'x') !== null, '按 error.code 识别未找到工具')
+  const quotedMissing = [{ type: 'text', text: 'Error: unknown tool "mnemos_typo"' }]
+  assert(buildUnknownToolGuidance({ isError: true, error: { code: 'PERMISSION_DENIED' }, content: quotedMissing }, 'mnemos_typo', REAL) === null, '权限拒绝不附工具名引导')
+  assert(detectUnknownTool({ ...unknownResult('x'), isError: false }, 'x') === null, '成功标记优先于残留错误字段')
+  assert(detectUnknownTool({ error: { code: 'PERMISSION_DENIED', name: 'ToolNotFoundError' } }, 'x') === null, '明确错误码优先于错误类名')
+  assert(detectUnknownTool(unknownResult('run_code'), 'run_code') === null, 'PTC 外层结构化报错不触发原生引导')
+  assert(buildUnknownToolGuidance({ isError: false, content: quotedMissing }, 'mnemos_typo', REAL) === null, '成功正文引用错误不附引导')
+  assert(buildUnknownToolGuidance({ isError: true, content: quotedMissing }, 'run_code', REAL) === null, 'PTC 外层异常不冒充原生未知工具')
+  assert(buildUnknownToolGuidance({ isError: true, content: quotedMissing }, 'mnemos_open', REAL) === null, '正文工具名不符时不附引导')
   assert(detectUnknownTool({ content: [{ type: 'text', text: 'Error: unknown tool "y"' }] }, 'y') !== null, '按正文文本识别')
   assert(detectUnknownTool({ isError: true, content: [{ type: 'text', text: '命令失败：退出码 1' }] }, 'pwsh') === null, '★ 普通报错不误判')
 
@@ -1556,6 +1613,18 @@ console.log('== 66. 工具名未找到时的引导（本次 sensenova 实测暴�
 
   // 钩子行为
   const guide = makeUnknownToolGuide({ knownNames: REAL })
+  const boundaryCases = [
+    { name: 'mnemos_reremember', result: unknownResult('mnemos_reremember'), expectHint: true },
+    { name: 'run_code', result: { isError: true, content: quotedMissing } },
+    { name: 'mnemos_typo', result: { isError: true, error: { code: 'PERMISSION_DENIED' }, content: quotedMissing } },
+    { name: 'mnemos_typo', result: { isError: false, content: quotedMissing } },
+  ]
+  for (const { name, result, expectHint } of boundaryCases) {
+    const decision = { kind: 'accept', content: result.content }
+    const actual = await guide({ name }, result, async () => decision)
+    assert(expectHint ? actual.content.length === decision.content.length + 1 && actual.content[0] === decision.content[0]
+      : actual === decision, `post-execute 保留原始结果并按调用类型追加引导：${name}/${result.error?.code ?? result.isError}`)
+  }
   const next = async () => ({ kind: 'accept', content: [{ type: 'text', text: 'Error: unknown tool "mnemos_reremember"' }] })
   const out = await guide({ name: 'mnemos_reremember' }, unknownResult('mnemos_reremember'), next)
   assert(out.kind === 'accept' && out.content.length === 2, '★ 未知 mnemos 工具：追加一段引导')
@@ -1805,6 +1874,29 @@ console.log('== 68. 第三条评审因素：B2 独立判定 + B3 进评审（含
   const st68d2 = JSON.parse(await fs.readFile(st68d, 'utf8'))
   assert(st68d2.missT > 0, '★ 仍推进水位（不会被反复重读）')
 
+  const tied = await rvCase('miss-cursor-reload', { replies: [], signal: false, emptyUsage: true })
+  await fs.mkdir(path.join(tied.root, 'other'), { recursive: true })
+  await fs.writeFile(path.join(tied.root, 'other', 'SKILL.md'), ORIG.replace('name: demorv', 'name: other'), 'utf8')
+  const tiedFile = path.join(tied.root, 'misses.jsonl')
+  const appendTied = (id, skill, reason) => fs.appendFile(tiedFile, JSON.stringify({ id, t: 200, skill, reason, session: id }) + '\n', 'utf8')
+  await appendTied('first', 'demorv', 'desc-gap')
+  await appendTied('first', 'demorv', 'desc-gap')
+  await appendTied('deferred', 'other', 'desc-gap')
+  let tiedCalls = 0
+  const cycleTied = () => runSkillReview({ ...tied.deps, missFile: tiedFile, maxPerCycle: 1, llm: { async *stream() {
+    tiedCalls++
+    yield { type: 'text-delta', text: JSON.stringify({ change: false, reason: 'no change' }) }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  } } })
+  const tiedFirst = await cycleTied()
+  assert(tiedFirst.results?.some(r => r.skill === 'other' && r.step === 'deferred') && tiedCalls === 1 && tiedFirst.misses === 2, '漏用游标：同毫秒第二条因限额延期')
+  const tiedSecond = await cycleTied()
+  assert(tiedSecond.results?.length === 1 && tiedSecond.results[0].skill === 'other' && tiedSecond.results[0].step === 'no-change' && tiedCalls === 2, '漏用游标：重载后只评延期项')
+  await appendTied('late', 'demorv', 'late-desc-gap')
+  const tiedThird = await cycleTied()
+  assert(tiedThird.results?.length === 1 && tiedThird.results[0].step === 'no-change' && tiedCalls === 3, '漏用游标：同毫秒晚到项不漏评')
+  assert((await cycleTied()).step === 'idle' && tiedCalls === 3, '漏用游标：已消费 UUID 不重评')
+
   // 反馈证据优先于 miss（模式选择）
   const st68c = path.join(md, 'rstate3.json')
   const sig68 = path.join(md, 'sig3.jsonl')
@@ -2016,246 +2108,15 @@ console.log('== 72. F-1 修复：load 未完成即写入，不再把整库覆盖
   assert(h.loaded === true && h.memories.size === 4, '★ 并发 ensureLoaded 幂等，且只 load 一次')
 }
 
-console.log('== 73. F-2 折叠快照 + 元记录（确定性抽取 / 保底原文 / 不干扰折叠）==')
+console.log('== 73. 共用事件解析：技能原文和工具失败，不收集折叠内容 ==')
 {
-  // ── 夹具：**构造的假事件 + 最小 session 桩**（只含 eventAt / deriveEventMessage，
-  //    与宿主核实到的两个方法一一对应；不含任何 DSH 上下文，也不读系统提示）──
-  const mkSession = (id, events) => {
-    const bySeq = new Map(events.map((e) => [e.seq, e]))
-    return {
-      id,
-      eventAt: (s) => bySeq.get(s),
-      // 与 dsh-session/lib/index.js:214-227 的映射一致
-      deriveEventMessage: (ev) => {
-        if (!ev) return null
-        if (ev.type === 'user/message') return ev.data
-        if (ev.type === 'tool/result' || ev.type === 'assistant/message') return ev.data.message ?? null
-        return null
-      },
-    }
-  }
-  const EVENTS = [
-    // tool/call 不在 surface 上（实测如此）—— 工具名只能顺 sourceEventSeqs 回溯
-    { seq: 1, type: 'tool/call', data: { callId: 'c1', name: 'pwsh' } },
-    { seq: 2, type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '帮我把 ffmpeg 装好\n第二行不该被取到' }], source: { kind: 'user' } } },
-    { seq: 3, type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '这是技能目录注入，不该算用户请求' }], source: { kind: 'skill-catalog' } } },
-    { seq: 4, type: 'tool/result', data: { message: { role: 'tool', isError: true, content: [{ type: 'text', text: 'Error: EPERM writing to npm-cache\n更多细节不该被取' }] }, error: { name: 'FsError', code: 'EPERM' } }, sourceEventSeqs: [1] },
-    { seq: 5, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '结论：这条路线走不通。\n这是一句无关的普通句子。' }] } } },
-    { seq: 6, type: 'tool/result', data: { message: { role: 'tool', isError: false, content: [{ type: 'text', text: '成功的输出' }] } }, sourceEventSeqs: [7] },
-    { seq: 7, type: 'tool/call', data: { callId: 'c2', name: 'read' } },
-  ]
-  const S = mkSession('S-73', EVENTS)
-
-  // ── A1 模式表是导出的单一真相源 ──
-  assert(Array.isArray(NEGATIVE_CONCLUSION_PATTERNS) && NEGATIVE_CONCLUSION_PATTERNS.length === 11, '★ 模式表导出为常量（11 条，单一真相源）')
-  assert(NEGATIVE_CONCLUSION_PATTERNS.every((p) => typeof p.name === 'string' && p.re instanceof RegExp), '模式表每项含 name + RegExp（照 secret-patterns 风格）')
-  assert(NEGATIVE_CONCLUSION_PATTERNS.some((p) => p.name === 'retry-stop-zh' && p.re.test('不要再试')), '中文模式命中「不要再试」')
-  assert(matchNegative('Do NOT retry this route') === 'do-not-en', '★ 英文模式大小写不敏感（Do NOT）')
-  assert(matchNegative('这条路已经 ruled out 了') === 'ruled-out-en', '英文 ruled out 命中')
-  assert(matchNegative('这是一个完全无关的句子') === null, '无关句子不命中')
-
-  // ── A2 确定性抽取：三类各命中一条 ──
-  const facts = extractShadowedFacts(S, [2, 3, 4, 5, 6])
-  assert(facts.failures.length === 1, '① 工具失败抽出 1 条')
-  assert(facts.failures[0].tool === 'pwsh', '★ 工具名回溯到 tool/call（tool/call 不在遮蔽区里）')
-  assert(facts.failures[0].error === 'Error: EPERM writing to npm-cache', '错误只取首行（不含"更多细节"）')
-  assert(facts.failures[0].seq === 4, '工具失败带来源 seq')
-  assert(facts.userRequests.length === 1 && facts.userRequests[0].text === '帮我把 ffmpeg 装好', '② 用户请求只取 kind=user 的首行')
-  assert(facts.userRequests[0].seq === 2, '用户请求带来源 seq')
-  assert(facts.negatives.length === 1 && facts.negatives[0].text.includes('走不通'), '③ 负面结论抽出 1 条')
-  assert(facts.negatives[0].pattern === 'dead-end-zh' && facts.negatives[0].seq === 5, '负面结论带命中的模式名与来源 seq')
-  assert(facts.totals.failures === 1 && facts.totals.userRequests === 1 && facts.totals.negatives === 1, 'totals 与列出条数一致')
-
-  // skill-catalog 不算用户请求；非错误的 tool/result 不算失败
-  assert(!facts.userRequests.some((u) => u.seq === 3), '★ skill-catalog 注入不被当作用户请求（白名单）')
-  assert(!facts.failures.some((f) => f.seq === 6), '成功的 tool/result 不算失败')
-
-  // 取不到结构就安全跳过（不猜）
-  assert(nodeText({ type: 'compaction/start', data: { turn: 1 } }, null) === '', '未知类型节点：不猜结构，返回空串')
-  assert(derivedMessage(S, 999).ev === null, '越界 seq：eventAt 返回空 → 安全跳过')
-  assert(toolNameForCall(S, { type: 'tool/result', data: { message: {} } }) === '?', '解析不到工具名 → 返回 ?（不猜）')
-  assert(isToolFailure({ type: 'tool/result', data: { message: { isError: true } } }) === true, 'isError=true 判为失败')
-  assert(isToolFailure({ type: 'tool/result', data: { message: { isError: true }, error: null } }) === true, '★ error=null 但 isError=true 仍算失败（真实日志见过）')
-
-  // 有界：单条字符上限
-  assert(clip('x'.repeat(500)).length === 301, '单条事实按字符上限截断（+省略号）')
-  assert(firstLine('\n\n  首行  \n次行') === '首行', 'firstLine 取首个非空行')
-
-  // ★ 真实日志（seq 935）暴露的缺陷：失败的 web_fetch 结果里，第一个 text 块是**我们自己注入的标记**，
-  //   错误正文在后面。取"错误首行"不能把自家标记当成原文。
-  const MARKED = '[外部信息 · web_fetch · 可能过时或有偏，需验证]\nError: fetch failed\n'
-  assert(INJECTED_MARKER_PREFIXES.length > 0 && INJECTED_MARKER_PREFIXES[0] === '[外部信息 ·', '注入标记前缀是导出的单一真相源')
-  assert(firstLine(MARKED) === '[外部信息 · web_fetch · 可能过时或有偏，需验证]', '（对照）firstLine 会取到标记 —— 正是要修的行为')
-  assert(firstMeaningfulLine(MARKED) === 'Error: fetch failed', '★ 工具失败的首行跳过 Mnemos 自己注入的标记')
-  assert(firstMeaningfulLine('[外部信息 · web_fetch · 可能过时或有偏，需验证]') === '[外部信息 · web_fetch · 可能过时或有偏，需验证]', '★ 整段只有标记时退回首行（"失败"这件事不能丢）')
-  const markedEv = { seq: 9, type: 'tool/result', data: { message: { role: 'tool', isError: true, content: [{ type: 'text', text: MARKED }] } }, sourceEventSeqs: [1] }
-  const markedSession = mkSession('S-mark', [EVENTS[0], markedEv])
-  const markedFacts = extractShadowedFacts(markedSession, [9])
-  assert(markedFacts.failures[0].error === 'Error: fetch failed' && markedFacts.failures[0].tool === 'pwsh', '★ 抽取出来的失败事实是错误本身，不是注入标记')
-
-  // ── B 保底快照：超长输入保留头尾并标注省略量 ──
-  const long = 'HEAD' + 'a'.repeat(5000) + 'TAIL'
-  const cut = truncateWithOmission(long, 400)
-  assert(cut.omitted === 5000 + 8 - 400, '★ 省略量精确（原文长度 − 实际保留长度）')
-  assert(cut.text.includes('此处省略') && cut.text.includes(String(cut.omitted)), '★ 标注了省略了多少字符')
-  assert(cut.text.startsWith('HEAD') && cut.text.endsWith('TAIL'), '★ 保留头 + 尾（不丢两端的上下文）')
-  assert(truncateWithOmission('短文本', 400).omitted === 0, '未超限：不标注、不省略')
-  const fb = buildFallbackText(facts.nodes, 4000)
-  assert(fb.text.includes('[seq 2 · user/message]') && fb.text.includes('帮我把 ffmpeg 装好'), '保底原文按节点顺序拼接并带 seq 标注')
-  assert(fb.omitted === 0, '本夹具未超限：无省略')
-
-  // ── C 落盘：写一条记忆 ──
-  const recs = []
-  const storeStub = { remember: async (rec) => { recs.push(rec); return { id: 'mem-' + recs.length } } }
-  const warnings = []
-  const hook = makeCompactionSnapshot({ store: storeStub, onWarn: (m) => warnings.push(m) })
-  const mkEvent = (seq, over = {}) => ({
-    type: 'compaction/summary', seq,
-    data: { compactionId: 'cp-' + seq, summary: [{ type: 'text', text: '（摘要）' }], shadowedRange: { start: 2, end: 6 }, shadowedSeqs: [2, 3, 4, 5, 6], shadowedTokenCount: 1234, ...over },
-  })
-  const out = await hook.observe(S, mkEvent(100))
-  assert(recs.length === 1, '★ compaction/summary → 恰好写一条记忆')
-  assert(recs[0].tags.includes(COMPACTION_SNAPSHOT_TAG), '★ tags 含 compaction-snapshot（便于日后筛掉/召回）')
-  assert(recs[0].source === 'internal', 'source=internal（不是 autobiography/external）')
-  assert(recs[0].sessionId === 'S-73', 'sessionId 取自 session.id')
-  assert(recs[0].summary.startsWith('折叠快照：遮蔽 5 节点 / 1234 token'), 'summary 含条数概要：' + recs[0].summary.slice(0, 40))
-  assert(/工具失败 1 条、用户请求 1 条、负面结论 1 条/.test(recs[0].summary), 'summary 含三类条数')
-  assert(recs[0].content.includes('① 三类硬事实') && recs[0].content.includes('② 保底原文') && recs[0].content.includes('③ 元数据'), 'content 是三段式')
-  assert(recs[0].content.includes('本版只存事实卡') && !recs[0].content.includes('保底原文（有界 4000 字符'),
-    '★★ V6-16：只存事实卡，不存 4K 保底原文')
-  assert(recs[0].content.includes('shadowedRange: 2 → 6'), '元数据含 shadowedRange')
-  assert(recs[0].content.includes('shadowedTokenCount: 1234'), '元数据含 shadowedTokenCount')
-  assert(recs[0].content.includes('shadowedSeqs: 共 5 个'), '元数据含 shadowedSeqs')
-  assert(recs[0].content.includes('cp-100'), '元数据含 compactionId')
-  assert(recs[0].content.includes('seq 2：帮我把 ffmpeg 装好'), '正文含抽取结果与来源 seq')
-  assert(recs[0].content.includes('[工具失败 共 1 条]') && recs[0].content.includes('[负面结论 共 1 条]'), '★ 分类表头只报一次总数（不重复"共 N 条 N 条"）')
-  assert(recs[0].content.includes('[用户原始请求 共 1 条]'), '无省略时不加"仅列出前 N 条"')
-  assert(recs[0].content.includes('走不通'), '正文含负面结论原文')
-  assert(!Object.hasOwn(recs[0], 'surface') && !('inject' in recs[0]), '★ 记忆产物里没有注入字段（注入是另一条路：只带指针，不写进记忆）')
-  assert(out && out.summary === recs[0].summary, 'observe 返回写入回执')
-
-  // ── D 去重 / 幂等 / 上限 ──
-  await hook.observe(S, mkEvent(100))
-  assert(recs.length === 1, '★ 同一事件只处理一次（event.seq 去重）')
-  await hook.observe(S, mkEvent(101))
-  assert(recs.length === 1, '★ 同一 shadowedRange 只写一次（range 去重）')
-  await hook.observe(S, mkEvent(102, { shadowedSeqs: [], shadowedRange: { start: 9, end: 9 } }))
-  assert(recs.length === 1, 'shadowedSeqs 为空 → 跳过，不写记忆')
-  await hook.observe(S, { type: 'turn/start', seq: 103, data: {} })
-  await hook.observe(S, { type: 'user/message', seq: 104, data: { content: [], source: { kind: 'user' } } })
-  assert(recs.length === 1, '★ 非 compaction 事件一律不动（不干扰现有 turn/start、user/message 行为）')
-  await hook.observe(S, mkEvent(105, { shadowedSeqs: [2], shadowedRange: { start: 7, end: 7 } }))
-  assert(recs.length === 2, '不同遮蔽区且有硬事实 → 正常再写一条')
-
-  // 单会话上限
-  const capRecs = []
-  const capped = makeCompactionSnapshot({ store: { remember: async (r) => { capRecs.push(r) } }, onWarn: () => {}, maxSnapshotsPerSession: 2 })
-  for (const i of [0, 1, 2, 3]) {
-    await capped.observe(S, mkEvent(200 + i, { shadowedRange: { start: 10 + i, end: 20 + i }, shadowedSeqs: [2] }))
-  }
-  assert(capRecs.length === 2, '★ 单会话上限生效（最多 2 条，不是 4 条）')
-  assert(MAX_SNAPSHOTS_PER_SESSION >= 1, '上限常量为正数（默认值有意义）')
-
-  // ── D2 无关内容：不命中三类 → 不写记忆（V6-16：只做短期兜底）──
-  const plainRecs = []
-  let plainNotice = null
-  const plainHook = makeCompactionSnapshot({
-    store: { remember: async (r) => { plainRecs.push(r) } },
-    onWarn: () => {},
-    injectReminder: async (_sid, text) => { plainNotice = text; return true },
-  })
-  const plainSession = mkSession('S-plain', [
-    { seq: 11, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '这一段没有任何关键词，但它是任务的真实上下文。' }] } } },
-  ])
-  await plainHook.observe(plainSession, { type: 'compaction/summary', seq: 300, data: { shadowedRange: { start: 11, end: 11 }, shadowedSeqs: [11], shadowedTokenCount: 42 } })
-  assert(plainRecs.length === 0, '★ 三类全不命中 → 不写记忆（只注入"无硬事实"）')
-  assert(plainNotice && plainNotice.includes('没有抽到硬事实'), '★ 无硬事实时提醒仍说明"没抽到"（不是静默）')
-
-  // 有界：类内条数超上限时如实标注"共 N 条，仅列出前 M 条"
-  const manyEvents = [{ seq: 1, type: 'tool/call', data: { callId: 'c1', name: 'pwsh' } }]
-  for (let i = 0; i < 10; i++) {
-    manyEvents.push({ seq: 40 + i, type: 'tool/result', data: { message: { role: 'tool', isError: true, content: [{ type: 'text', text: `Error: 第 ${i} 次失败` }] } }, sourceEventSeqs: [1] })
-  }
-  const manyRecs = []
-  const manyHook = makeCompactionSnapshot({ store: { remember: async (r) => { manyRecs.push(r) } }, onWarn: () => {} })
-  await manyHook.observe(mkSession('S-many', manyEvents), {
-    type: 'compaction/summary', seq: 700,
-    data: { shadowedRange: { start: 40, end: 49 }, shadowedSeqs: manyEvents.slice(1).map((e) => e.seq), shadowedTokenCount: 99 },
-  })
-  assert(/工具失败 10 条/.test(manyRecs[0].summary), '★ 摘要报的是真实总数（10 条），不是被列出的条数')
-  assert(manyRecs[0].content.includes('[工具失败 共 10 条，仅列出前 8 条]'), '★ 正文标注"共 10 条，仅列出前 8 条"（有界且不骗人）')
-  assert((manyRecs[0].content.match(/^- seq 4\d · pwsh：Error: 第/gm) || []).length === MAX_ITEMS_PER_CLASS, `正文实际只列 ${MAX_ITEMS_PER_CLASS} 条`)
-
-  // ── D3 疑似凭据：**打码后写入**（F-3 行为变更，详见测试 75）；其它错误仍被吞掉 ──
-  const FAKE_SK = 'sk-' + 'Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0Pp'
-  const secDir = path.join(dir, 'f2sec')
-  const secStore = new MemoryStore(path.join(secDir, 'memory.json'))
-  const secWarns = []
-  const secHook = makeCompactionSnapshot({ store: secStore, onWarn: (m) => secWarns.push(m) })
-  const secSession = mkSession('S-sec', [
-    { seq: 21, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: `顺手把 key ${FAKE_SK} 记下来，此后不要再试这条路线。` }] } } },
-  ])
-  let threw = null
-  let secOut = 'unset'
-  try {
-    secOut = await secHook.observe(secSession, { type: 'compaction/summary', seq: 400, data: { shadowedRange: { start: 21, end: 21 }, shadowedSeqs: [21], shadowedTokenCount: 7 } })
-  } catch (e) { threw = e }
-  assert(threw === null, '★★ store.remember 抛错（疑似凭据）时钩子**不抛出**：折叠流程不受影响')
-  // F-3 变更：不再整条丢弃，而是打码后写入（快照是机械产物，模型没法重写它）
-  assert(secOut !== null && secOut.redacted === true, '★ 疑似凭据 → 打码后写入（不再整条丢）')
-  assert(secWarns.some((m) => m.includes('已打码后写入')), '★ 打码走 onWarn 告警（让人知道有内容被屏蔽）')
-  assert(!secWarns.join('\n').includes(FAKE_SK), '★★ 告警里不含凭据内容')
-  await secStore.ensureLoaded()
-  assert(secStore.memories.size === 1, '★ 快照仍然落盘（价值不再被丢弃）')
-  assert(!JSON.stringify([...secStore.memories.values()]).includes(FAKE_SK), '★★ 落盘的记忆里不含凭据内容')
-  // 打码不污染后续：正常折叠照常写
-  await secHook.observe(S, { type: 'compaction/summary', seq: 401, data: { shadowedRange: { start: 5, end: 5 }, shadowedSeqs: [5], shadowedTokenCount: 3 } })
-  assert(secStore.memories.size === 2, '★ 打码不影响后续折叠（后续照常写）')
-
-  // 内部任何异常都不许漏出去；**非凭据**错误仍走"吞掉 + 告警"（不掩盖真故障）
-  const brokenWarns = []
-  const brokenHook = makeCompactionSnapshot({ store: { remember: async () => { throw new Error('boom') } }, onWarn: (m) => brokenWarns.push(m) })
-  const brokenSession = { id: 'S-broken', get eventAt() { throw new Error('bad session') }, deriveEventMessage: () => null }
-  let threw2 = null
-  try { await brokenHook.observe(brokenSession, { type: 'compaction/summary', seq: 500, data: { shadowedSeqs: [1], shadowedRange: { start: 1, end: 1 } } }) } catch (e) { threw2 = e }
-  assert(threw2 === null, '★ session 接口异常时也不抛出')
-  await brokenHook.observe(S, { type: 'compaction/summary', seq: 501, data: { shadowedSeqs: [5], shadowedRange: { start: 5, end: 5 } } })
-  assert(brokenWarns.some((m) => m.includes('折叠快照失败')), '★ 非凭据错误仍走 onWarn 告警（不被"打码重试"掩盖）')
-  assert(brokenWarns.every((m) => !m.includes('已打码')), '★ 非凭据错误不谎称"已打码"')
-  const noStore = await makeCompactionSnapshot({}).observe(S, mkEvent(600))
-  assert(noStore && noStore.summary === null, '★ 没有 store 时只观察、不写、不抛错')
-  assert((await hook.observe(null, null)) === null, '空参数不抛错')
-
-  // ── E ★ 反向测试：机制独立成立，不读系统提示、不依赖任何提示文本 ──
-  const modSrc = await fs.readFile(new URL('../src/compaction-snapshot.js', import.meta.url), 'utf8')
-  assert(!/systemPrompt|self_narrative|系统提示/.test(modSrc), '★★ 模块源码不引用系统提示（机制不靠提示文本成立）')
-  assert(!/plain\s*\(/.test(modSrc), '★ 快照正文不调用 plain()（注入只带指针、不搬正文，也用不到它）')
-  assert(!/ctx\./.test(modSrc), '★ 对 DSH 零依赖：不碰 ctx.compaction、不自己注册钩子（接线在 index.js）')
-  assert(typeof hook.observe === 'function' && Object.keys(hook).every((k) => typeof hook[k] === 'function'), '接口最小：只暴露函数（observe/snapshotState）')
-  // 抽取函数在任何 session 桩上都能跑 —— 只依赖 eventAt + deriveEventMessage 两个已核实方法
-  const bare = { eventAt: (s) => (s === 31 ? { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '已排除这个方向' }] } } } : undefined), deriveEventMessage: (ev) => ev.data.message ?? null }
-  const bareFacts = extractShadowedFacts(bare, [31])
-  assert(bareFacts.negatives.length === 1 && bareFacts.negatives[0].pattern === 'ruled-out-zh', '★ 只给两个已核实方法即可工作（无 DSH 上下文、无提示文本）')
-  assert(buildSnapshotSummary({ nodeCount: 1, tokenCount: 0, facts: bareFacts }).includes('遮蔽 1 节点'), '摘要构造器是纯函数')
-  assert(MAX_ITEMS_PER_CLASS === 8 && SNAPSHOT_TEXT_CHARS === 4000, '有界常量已定（每类 8 条 / 保底 4000 字符）')
-}
-
-// ★ V6-16：折叠快照 7 天 TTL（只删纯事实卡；存档/继承标签的汇总不动）
-{
-  const now = Date.now()
-  const mem = new Map([
-    ['old-snap', { id: 'old-snap', tags: [COMPACTION_SNAPSHOT_TAG, 'compaction'], createdAt: now - SNAPSHOT_TTL_MS - 1000 }],
-    ['new-snap', { id: 'new-snap', tags: [COMPACTION_SNAPSHOT_TAG, 'compaction'], createdAt: now - 1000 }],
-    ['archive-snap', { id: 'archive-snap', tags: [COMPACTION_SNAPSHOT_TAG, 'compaction', 'session-archive'], createdAt: now - SNAPSHOT_TTL_MS - 1000 }],
-    ['consolidated', { id: 'consolidated', tags: [COMPACTION_SNAPSHOT_TAG, 'decision', 'ability', 'event', 'x', 'y'], createdAt: now - SNAPSHOT_TTL_MS - 1000 }],
-  ])
-  const deleted = []
-  const store = { memories: mem, delete: async (id) => { deleted.push(id); mem.delete(id) } }
-  const r = await pruneCompactionSnapshots(store, { now })
-  assert(r.scanned === 2, `★ TTL 扫描只算纯快照（实测 ${r.scanned}）`)
-  assert(r.deleted === 1 && deleted[0] === 'old-snap', '★★ 超过 7 天的纯快照被删（带墓碑）')
-  assert(mem.has('new-snap') && mem.has('archive-snap') && mem.has('consolidated'),
-    '★ 未过期 / 存档 / 继承标签的汇总不误删')
+  const msg={role:'user',content:[{type:'text',text:'原始记录'}]}
+  assert(nodeText({type:'user/message',data:msg})==='原始记录','用户原文可读')
+  assert(nodeText({type:'assistant/message',data:{message:msg}})==='原始记录','消息回退读取')
+  assert(nodeText({type:'compaction/summary',data:{message:msg}})==='', '未知事件不作为用户文本')
+  assert(isToolFailure({type:'tool/result',data:{message:{isError:true}}}),'工具消息错误')
+  assert(isToolFailure({type:'tool/result',data:{error:{code:'FAIL'}}}),'原始工具错误')
+  assert(!isToolFailure({type:'user/message',data:{error:{}}}),'非工具事件不能判成工具失败')
 }
 
 console.log('== 74. F-3 save() 串行化：交错写不丢记录 + 错误只抛给本次调用者 ==')
@@ -2337,212 +2198,18 @@ console.log('== 74. F-3 save() 串行化：交错写不丢记录 + 错误只抛�
   assert(onDisk74c.length === s74c.memories.size, `★★ 10 个并发写：磁盘条数 = 内存条数（${onDisk74c.length}）`)
 }
 
-console.log('== 75. F-3 折叠快照：疑似凭据 → 打码后**只重试一次**（不再整条丢掉）==')
+console.log('== 75. 旧卡与显式任务交接独立，重开后仍然可追溯 ==')
 {
-  // 夹具：与测试 73 同一套最小 session 桩（只含 eventAt / deriveEventMessage 两个已核实方法）
-  const mkStubSession = (id, events) => {
-    const bySeq = new Map(events.map((e) => [e.seq, e]))
-    return {
-      id,
-      eventAt: (s) => bySeq.get(s),
-      deriveEventMessage: (ev) => {
-        if (!ev) return null
-        if (ev.type === 'user/message') return ev.data
-        if (ev.type === 'tool/result' || ev.type === 'assistant/message') return ev.data.message ?? null
-        return null
-      },
-    }
-  }
-  const FAKE75 = 'sk-' + 'Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk' // 明确是假的（形如 sk- + 32 位）
-  assert(findSecrets(FAKE75).length === 1, '前置：这段假凭据确实会被 secret-patterns 命中')
-
-  const d75 = path.join(dir, 'f3sec')
-  const store75 = new MemoryStore(path.join(d75, 'memory.json'))
-  const warns75 = []
-  const hook75 = makeCompactionSnapshot({ store: store75, onWarn: (m) => warns75.push(m) })
-  const S75 = mkStubSession('S-75', [
-    { seq: 31, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: `临时用了 ${FAKE75}，此后不要再试这条路线。` }] } } },
-  ])
-  const out75 = await hook75.observe(S75, { type: 'compaction/summary', seq: 900, data: { shadowedRange: { start: 31, end: 31 }, shadowedSeqs: [31], shadowedTokenCount: 9 } })
-
-  await store75.ensureLoaded()
-  const written75 = [...store75.memories.values()]
-  const w75 = written75[0] || {} // 断言用可选兜底：回归时给出失败计数，而不是把整个套件打断在 TypeError 上
-  const w75Detail = String(w75.detail || '')
-  const w75Summary = String(w75.summary || '')
-  assert(out75 !== null && out75.redacted === true, '★ 命中凭据 → 打码后写入，回执标注 redacted')
-  assert(written75.length === 1, '★★ 快照仍然写入成功（不再整条丢）')
-  assert(!JSON.stringify(written75).includes(FAKE75), '★★ JSON.stringify(写入的记忆) 不含那个假凭据（最重要）')
-  assert(w75Detail.includes('已屏蔽'), '★ 正文含打码标记')
-  assert(/\[已屏蔽:openai-key\]/.test(w75Detail), '★ 打码标记带模式名（便于定位是哪类凭据）')
-  assert(w75Summary.includes('含已屏蔽内容'), '★ summary 注明"含已屏蔽内容"（但不含凭据本身）')
-  assert(!w75Summary.includes(FAKE75), '★★ summary 里也不含凭据内容')
-  assert(w75Detail.includes('此后不要再试这条路线'), '★ 打码只作用于命中片段，其余内容原样保留')
-  assert(w75Detail.includes('三类硬事实'), '★ 打码后的仍是完整快照（三段式）')
-  assert(!warns75.join('\n').includes(FAKE75), '★★ 告警里不含凭据内容')
-
-  // 审计：与 memory.json 同级，记 action:'redacted' + where:'compaction-snapshot'
-  const audit75 = path.join(d75, 'secret-blocks.jsonl')
-  assert(secretBlocksFileFor(store75.dataFile) === audit75, '前置：审计文件路径 = 与 memory.json 同级')
-  let auditLines75 = []
-  try {
-    auditLines75 = (await fs.readFile(audit75, 'utf8')).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
-  } catch { auditLines75 = [] }
-  const a75 = auditLines75[0] || {}
-  assert(auditLines75.length === 1, '★ 命中记入审计（1 条）')
-  assert(a75.action === 'redacted' && a75.where === 'compaction-snapshot', '★ 审计 action=redacted、where=compaction-snapshot')
-  assert((a75.patterns || []).includes('openai-key'), '★ 审计含模式名')
-  assert(!JSON.stringify(auditLines75).includes(FAKE75), '★★ 审计里也不含凭据内容')
-
-  // ★ 只重试一次：让第二次也失败 → 必须恰好 2 次尝试，且放弃（onWarn），绝不循环
-  let attempts = 0
-  const alwaysReject = { remember: async () => { attempts++; throw new Error('拒绝写入记忆：内容里疑似含凭据（命中模式：openai-key×1）。') } }
-  const warns75b = []
-  const hook75b = makeCompactionSnapshot({ store: alwaysReject, onWarn: (m) => warns75b.push(m) })
-  const out75b = await hook75b.observe(S75, { type: 'compaction/summary', seq: 901, data: { shadowedRange: { start: 31, end: 31 }, shadowedSeqs: [31], shadowedTokenCount: 9 } })
-  assert(attempts === 2, `★ 只重试一次：总共恰好 2 次尝试（实测 ${attempts} 次），没有循环`)
-  assert(out75b === null, '★ 第二次仍失败 → 放弃（返回 null，不抛出）')
-  assert(warns75b.some((m) => m.includes('折叠快照失败')), '★ 最终失败走 onWarn 告警')
-  assert(!warns75b.join('\n').includes(FAKE75), '★★ 告警仍不含凭据内容')
-
-  // 反向：**非凭据**错误不许被"打码重试"掩盖 → 只尝试一次就放弃
-  // （用不含凭据的会话：否则变量就不是"错误类型"，而是"内容里有没有凭据"）
-  const S75plain = mkStubSession('S-75plain', [
-    { seq: 41, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '这条路线已排除。' }] } } },
-  ])
-  let attempts2 = 0
-  const boomStore = { dataFile: path.join(dir, 'f3boom', 'memory.json'), remember: async () => { attempts2++; throw new Error('磁盘炸了') } }
-  const warns75c = []
-  const hook75c = makeCompactionSnapshot({ store: boomStore, onWarn: (m) => warns75c.push(m) })
-  await hook75c.observe(S75plain, { type: 'compaction/summary', seq: 902, data: { shadowedRange: { start: 41, end: 41 }, shadowedSeqs: [41], shadowedTokenCount: 9 } })
-  assert(attempts2 === 1, `★ 非凭据错误只尝试一次（实测 ${attempts2} 次），不假装"打码能救"`)
-  assert(warns75c.some((m) => m.includes('折叠快照失败') && m.includes('磁盘炸了')), '★ 非凭据错误如实告警（原始错误信息保留）')
-  const boomAudit = secretBlocksFileFor(boomStore.dataFile)
-  let boomAuditExists = false
-  try { await fs.readFile(boomAudit, 'utf8'); boomAuditExists = true } catch { boomAuditExists = false }
-  assert(boomAuditExists === false, '★ 非凭据错误不写 redacted 审计（审计不许说谎）')
-}
-
-console.log('== 76. 只在大折叠时存 + 折叠后注入指针（2026-10-17 用户拍板）==')
-{
-  const mkStubSession = (id, events) => {
-    const bySeq = new Map(events.map((e) => [e.seq, e]))
-    return {
-      id,
-      eventAt: (s) => bySeq.get(s),
-      deriveEventMessage: (ev) => {
-        if (!ev) return null
-        if (ev.type === 'user/message') return ev.data
-        if (ev.type === 'tool/result' || ev.type === 'assistant/message') return ev.data.message ?? null
-        return null
-      },
-    }
-  }
-  const big = 'x'.repeat(9000)
-  const toolResult = (seq, text, isError = true) => ({ seq, type: 'tool/result', data: { message: { role: 'tool', isError, content: [{ type: 'text', text }] }, ...(isError ? { error: { name: 'FsError', code: 'EPERM' } } : {}) }, sourceEventSeqs: [1] })
-  const EV76 = [
-    { seq: 1, type: 'tool/call', data: { callId: 'c1', name: 'pwsh' } },
-    { seq: 2, type: 'tool/result', data: { message: { role: 'tool', isError: true, content: [{ type: 'text', text: `Error: EPERM writing to npm-cache\n${big}` }] }, error: { name: 'FsError', code: 'EPERM' } }, sourceEventSeqs: [1] },
-    toolResult(3, 'Error: 第 3 次失败：这条路线不要再试'),
-    { seq: 4, type: 'user/message', data: { content: [{ type: 'text', text: '把默认工作区改到项目目录下' }], source: { kind: 'user' }, role: 'user', id: 'u4' } },
-    toolResult(5, `普通的大输出，没有任何关键词\n${big}`, false),
-  ]
-  const S76 = mkStubSession('S-76', EV76)
-  const sumEv = (seq, nodes = [2, 3, 4]) => ({ type: 'compaction/summary', seq, data: { shadowedRange: { start: nodes[0], end: nodes[nodes.length - 1] }, shadowedSeqs: nodes, shadowedTokenCount: 4200, compactionId: 'cp-' + seq } })
-
-  assert(COMPACTION_SUMMARY_EVENT === 'compaction/summary', '★ 只认大折叠事件')
-  assert(COMPACTION_SNAPSHOT_EVENTS.length === 1 && COMPACTION_SNAPSHOT_EVENTS[0] === COMPACTION_SUMMARY_EVENT,
-    '★★ 处理的事件集合里**只有** summary（prune 通道已移除）')
-
-  // ── ① prune 事件：什么都不做（不写记忆、不注入）──
-  {
-    const recs = []
-    const inj = []
-    const hook = makeCompactionSnapshot({
-      store: { remember: async (r) => { recs.push(r); return { id: 'x' } } },
-      onWarn: () => {},
-      injectReminder: (sid, t) => { inj.push(t); return true },
-    })
-    const out = await hook.observe(S76, { type: 'compaction/prune', seq: 1998, data: { shadowedRange: { start: 2, end: 2 }, shadowedSeqs: [2], shadowedTokenCount: 4200 } })
-    assert(out === null, '★★ compaction/prune 不再处理（生产 25/25 全是噪音：工具失败 0、用户请求 0）')
-    assert(recs.length === 0 && inj.length === 0, '★★ 也不写记忆、不注入 —— 这条通道彻底关掉')
-    // 源码级：常量也一起删了，避免"半死"状态被别处再引用
-    const src76 = await fs.readFile(path.join(pluginRoot, 'src', 'compaction-snapshot.js'), 'utf8')
-    assert(!src76.includes('COMPACTION_PRUNE_EVENT') && !src76.includes('COMPACTION_PRUNE_TAG'),
-      '★★ 源码里已无 prune 常量（不是"留着但不用"）')
-  }
-
-  // ── ② 大折叠：写一条 + 注入一句指针（含记忆 id 与三类计数）──
-  {
-    const recs = []
-    const inj = []
-    const hook = makeCompactionSnapshot({
-      store: { remember: async (r) => { recs.push(r); return { id: 'mem-76-abc' } } },
-      onWarn: () => {},
-      injectReminder: (sid, text) => { inj.push({ sid, text }); return true },
-    })
-    const out = await hook.observe(S76, sumEv(100))
-    assert(recs.length === 1, '★ 大折叠 → 写一条快照记忆')
-    assert(out !== null && out.injected === true, '★★ 写完记忆后**注入了一次**提醒')
-    assert(inj.length === 1 && inj[0].sid === 'S-76', '★ 注入目标是这次折叠所在的会话')
-    const t = inj[0].text || ''
-    assert(t.includes('【折叠提醒】'), '★ 注入文本自带标记（不会被误当成用户说话）')
-    assert(t.includes('mem-76-abc') && t.includes('mnemos_open mem-76-abc'), `★★ 提醒里给出**记忆 id** 与取用方式（实测 "${t.slice(0, 60)}…"）`)
-    assert(t.includes('用户原始请求 1 条') && t.includes('工具失败 2 条'), '★★ 提醒里报出三类计数（几条结论被存下来了）')
-    assert(t.includes('关键负面结论') && t.includes('工具失败（最多 3 条）'),
-      '★★ V6-14：提醒直接带最高价值事实，不只给 id（不 open 也能看到"别再试"）')
-    assert(!t.includes(big), '★★ 只注入指针，不注入正文（正文在记忆里）')
-    assert(String(out.summary).includes('工具失败 2 条'), '★ 记忆 summary 仍按三类计数')
-  }
-
-  // ── ③ 注入失败：不影响快照本身，如实回报 ──
-  {
-    const recs = []
-    const warns = []
-    const hook = makeCompactionSnapshot({
-      store: { remember: async (r) => { recs.push(r); return { id: 'm-1' } } },
-      onWarn: (m) => warns.push(m),
-      injectReminder: () => { throw new Error('inbox 不可用') },
-    })
-    const out = await hook.observe(S76, sumEv(101))
-    assert(recs.length === 1, '★★ 注入失败时快照照写（注入是附加品，不许反过来咬主流程）')
-    assert(out && out.injected === false && String(out.injectError).includes('inbox 不可用'), '★ 回执如实记下注入失败原因')
-    assert(warns.some((m) => m.includes('折叠提醒注入失败')), '★ 也走告警出口（不静默）')
-  }
-
-  // ── ④ 没接注入器（纯 node 场景）：正常写、不抛 ──
-  {
-    const recs = []
-    const hook = makeCompactionSnapshot({ store: { remember: async (r) => { recs.push(r); return { id: 'm-2' } } }, onWarn: () => {} })
-    const out = await hook.observe(S76, sumEv(102))
-    assert(recs.length === 1 && out && out.injected === false, '★ 未接 injectReminder → 只写不注入（不抛）')
-  }
-
-  // ── ⑤ 去重与额度仍然生效 ──
-  {
-    const recs = []
-    const hook = makeCompactionSnapshot({ store: { remember: async (r) => { recs.push(r); return { id: 'm-' + recs.length } } }, onWarn: () => {}, maxSnapshotsPerSession: 2 })
-    await hook.observe(S76, sumEv(200))
-    assert(recs.length === 1, '★ 首条写入')
-    await hook.observe(S76, sumEv(200))
-    assert(recs.length === 1, '★ 重放同一事件 seq 不重复写')
-    await hook.observe(S76, { ...sumEv(201), data: { ...sumEv(201).data } })
-    assert(recs.length === 1, '★ 同一 shadowedRange 不重复写')
-    await hook.observe(S76, sumEv(202, [4]))
-    assert(recs.length === 2, '★ 新遮蔽区写入（到上限）')
-    await hook.observe(S76, sumEv(203, [1]))
-    assert(recs.length === 2, '★ 超过单会话上限 → 不再写')
-    const st = hook.snapshotState('S-76')
-    assert(st.count === 2, `★ 额度计数器只记 summary（实测 ${st.count}）`)
-  }
-
-  // ── ⑥ 提醒文本的纯函数（无 id 时不许假装有）──
-  {
-    const t = buildFoldNotice({ id: null, counts: { failures: 0, userRequests: 0, negatives: 3 }, nodeCount: 9, tokenCount: 100 })
-    assert(t.includes('id 未能取到'), '★ 拿不到 id 时如实说（不编一个）')
-    assert(t.includes('9 个节点') && t.includes('100 tokens'), '★ 规模写进提醒')
-    assert(buildFoldNotice({ id: 'a', counts: {}, nodeCount: 1, tokenCount: 1 }).includes('mnemos_open a'), '★ 有 id 时给出 open 指令')
-  }
+  const db = new MemoryStore(path.join(dir, 'legacy-cards', 'memory.json'))
+  const sessionId='test-recovery'
+  const previous = await db.remember({sessionId, tags:['compaction-snapshot'],summary:'旧事实卡',content:'历史材料'})
+  const opened=await db.openTask({goal:'恢复验证',notes:'仅只读；旧路线被证伪',sessionId})
+  const evidence=await db.remember({summary:'证据',content:'对照结果',tags:[`task:${opened.taskId}`],sessionId})
+  await db.appendTaskDone({taskId:opened.taskId,sessionId,text:'已核对基线',memoryId:evidence.id})
+  const disk=new MemoryStore(db.dataFile);await disk.load()
+  assert((await disk.open(previous.id)).detail==='历史材料','旧卡按 ID 读取')
+  const brief=disk.renderTaskBrief(opened.taskId)
+  assert(['恢复验证','仅只读','旧路线被证伪','已核对基线',evidence.id].every(t=>brief.includes(t)),'重载后任务图保留约束、已证伪路径、里程碑和证据地址')
 }
 
 console.log('== 77. 跨进程写保护：两个实例共用一个 dataFile（re-read + 合并 + 墓碑）==')
@@ -3503,6 +3170,9 @@ console.log('== 94b. ★ 归档闸门（2026-10-17）：隔离验证 / 未收尾
   const openIds = collectOpenTaskIds([plain, val, graph, handoff])
   assert(openIds.has('t-94b'), '★★ 未收尾的任务图能被识别出来（判据来自图自己的 open 标签）')
   assert(isArchiveProtected(handoff, openIds) === true, '★★ 未收尾任务下的交接记忆受保护')
+  const legacyHandoff = { ...handoff, tags: handoff.tags.map(tag => tag.replace(/^task:/, 'task=')) }
+  assert(isArchiveProtected(legacyHandoff, openIds), '未收尾任务的旧交接标签同样受归档保护')
+  assert(!isArchiveProtected(legacyHandoff, new Set()), '旧交接标签不保护已收尾任务')
   assert(isArchiveProtected(graph, openIds) === true, '★★ 任务图自己也受保护（否则图被归档掉，闸门就失去判据）')
 
   // 真归档一次：只有普通记录被归档，其余原样留在短时层，并被如实计数
@@ -3587,7 +3257,7 @@ console.log('== 94d. 任务图（多 agent 协作）：开图 / 填回执 / 收�
     goal: '把两篇外部资料核对成一份结论',
     assignments: [
       { id: 'a', task: '核对资料一' },
-      { id: 'b', task: '核对资料二' },
+      { id: 'b', task: '核对资料二', checkpointRequired: true },
     ],
     sessionId: SID,
   })
@@ -3598,6 +3268,56 @@ console.log('== 94d. 任务图（多 agent 协作）：开图 / 填回执 / 收�
     '★★ 图的标签齐全（task-graph + open + task:<id>）—— 闸门就是靠这几样认它的')
   assert(graph.layer === 'short', '★ 图落在短时层（收尾前不归档）')
   assert(graph.task.assignments.every((a) => a.status === 'pending'), '★ 分工初始状态 pending')
+  assert(graph.task.assignments[1].checkpointRequired === true && !graph.task.assignments[0].checkpointRequired, '仅显式标记的分工需要子图')
+  assert(graph.detail.includes('［需要子图］'), '任务图展示子图要求')
+  assert(!(await t.openTask({ goal: '格式错误', assignments: [{ id: 'a', task: 'x', checkpointRequired: 'true' }] })).ok, '拒绝非布尔子图要求')
+  const childArgs = { goal: '子图续接', checkpointOf: { taskId: opened.taskId, assign: 'b' } }
+  assert(!(await t.openTask({ ...childArgs, sessionId: SID })).ok, '父图会话不能充当子图执行会话')
+  assert(!(await t.openTask({ ...childArgs, sessionId: 'child', checkpointOf: { ...childArgs.checkpointOf, assign: 'a' } })).ok, '拒绝不需要子图的分工关联')
+  const child = await t.openTask({ ...childArgs, sessionId: 'child' })
+  assert(child.ok && t.memories.get(child.graphId).task.checkpointOf.assign === 'b', '子图持久绑定父图和分工')
+  const resumed = await t.openTask({ ...childArgs, sessionId: 'child' })
+  assert(resumed.graphId === child.graphId, '同一会话再次开图返回已有子图')
+  const checkpointReload = new MemoryStore(path.join(dir, 'x94d', 'memory.json'))
+  const diskResume = await checkpointReload.openTask({ ...childArgs, sessionId: 'child' })
+  assert(diskResume.graphId === child.graphId, '磁盘重载后续接同一子图')
+  const retired = await t.openTask({ ...childArgs, sessionId: 'retired-child' })
+  t.memories.get(retired.graphId).source = 'deprecated'
+  const replacement = await t.openTask({ ...childArgs, sessionId: 'retired-child' })
+  assert(replacement.ok && replacement.graphId !== retired.graphId, '续接不复用已作废子图')
+  const receipt = await t.remember({ summary: '子图交接', content: '子图交接', tags: ['task:' + opened.taskId, 'assign:b'], sessionId: 'child' })
+  const complete = { taskId: opened.taskId, assign: 'b', status: 'done', handoffId: receipt.id, sessionId: SID }
+  assert(!(await t.updateTask(complete)).ok && graph.task.assignments[1].status === 'pending', '长分工缺子图时保持待补')
+  const wrongChild = await t.openTask({ ...childArgs, sessionId: 'different-child' })
+  assert(!(await t.updateTask({ ...complete, childGraphId: wrongChild.graphId })).ok, '拒绝其他会话的子图')
+  const checkpointRecord = t.memories.get(child.graphId)
+  checkpointRecord.supersededBy = wrongChild.graphId
+  assert(!(await t.updateTask({ ...complete, childGraphId: child.graphId })).ok, '已被替代的子图不能作为完成依据')
+  delete checkpointRecord.supersededBy
+  assert((await t.updateTask({ ...complete, childGraphId: child.graphId })).ok, '匹配的子图和交接可完成长分工')
+  assert(t.renderTaskBrief(opened.taskId).includes(`子图 ${child.graphId}`), '父图简报显示已采用的子图记忆 ID')
+  assert((await t.open(child.graphId)).detail.includes(`父任务：${opened.taskId} · 分工 b`), '打开子图可追溯父任务及分工')
+  const adoptedReload = new MemoryStore(path.join(dir, 'x94d', 'memory.json'))
+  await adoptedReload.load()
+  const adoptedAssignment = adoptedReload.findTaskGraph(opened.taskId)?.task.assignments.find(a => a.id === 'b')
+  assert(adoptedAssignment?.status === 'done' && adoptedAssignment.childGraphId === child.graphId && adoptedAssignment.handoffId === receipt.id,
+    '重载后保留已完成分工的子图与交接引用')
+  assert(adoptedReload.renderTaskBrief(opened.taskId).includes(`子图 ${child.graphId}`), '重载后仍可从父图定位已采用的子图')
+  const competingReceipt = await t.remember({ summary: '其他会话交接', content: '其他会话交接',
+    tags: ['task:' + opened.taskId, 'assign:b'], sessionId: 'different-child' })
+  const mismatched = await t.updateTask({ ...complete, status: 'partial', handoffId: competingReceipt.id })
+  const currentAssignment = () => t.memories.get(opened.graphId).task.assignments[1]
+  assert(!mismatched.ok && currentAssignment().handoffId === receipt.id &&
+    currentAssignment().status === 'done', '更换交接不能破坏已绑定的子图归属')
+  const checkpointReceipt = t.memories.get(receipt.id)
+  const savedTags = checkpointReceipt.tags
+  checkpointReceipt.tags = ['task:' + opened.taskId, 'assign:a']
+  const stale = await t.updateTask({ ...complete, handoffId: undefined })
+  assert(!stale.ok && stale.reason.includes('交接已失效'), '再次完成长分工时复核已绑定交接的标签')
+  checkpointReceipt.tags = savedTags
+  assert((await t.updateTask({ ...complete, status: 'pending' })).ok, '恢复夹具分工状态')
+  currentAssignment().handoffId = null
+  currentAssignment().childGraphId = null
   assert(graph.detail.includes('未收尾'), '★ 展示文本标明未收尾')
 
   // 闸门：图 + 交接 + scratch 都不许被归档
@@ -3619,6 +3339,10 @@ console.log('== 94d. 任务图（多 agent 协作）：开图 / 填回执 / 收�
     '★ 不存在的分工 → 拒绝')
   assert((await t.updateTask({ taskId: opened.taskId, assign: 'a', status: 'done', sessionId: 'someone-else' })).ok === false,
     '★★ 非创建者会话更新 → 拒绝（单写者，防并发丢更新）')
+  assert(!(await t.updateTask({ taskId: opened.taskId, assign: 'a', status: 'done' })).ok, '无身份不能修改父图分工')
+  assert(!(await t.appendTaskDone({ taskId: opened.taskId, text: 'test' })).ok, '无身份不能登记里程碑')
+  assert(!(await t.citeTaskMemories({ taskId: opened.taskId, ids: ['skill:test'] })).ok, '无身份不能登记依赖')
+  assert(!(await t.closeTask({ taskId: opened.taskId, conclusion: 'test' })).ok, '无身份不能收尾')
   assert((await t.updateTask({ taskId: opened.taskId, assign: 'a', status: 'finished', sessionId: SID })).ok === false,
     '★ 非法 status → 拒绝')
   const otherTask = await t.openTask({ goal: '别的任务', assignments: [{ id: 'a', task: 'x' }], sessionId: SID })
@@ -3632,8 +3356,9 @@ console.log('== 94d. 任务图（多 agent 协作）：开图 / 填回执 / 收�
   assert(noAssign.ok === false && noAssign.reason.includes('assign:a'),
     `★★ [V6-07] handoff 缺 assign 标签 → 拒绝（实测：${noAssign.reason}）`)
 
+  const versionBeforeHandoff = t.memories.get(opened.graphId).version
   const upd = await t.updateTask({ taskId: opened.taskId, assign: 'a', status: 'done', handoffId: h1.id, note: '两份来源一致', sessionId: SID })
-  assert(upd.ok === true && upd.status === 'done' && upd.handoffId === h1.id && upd.graphVersion === 2,
+  assert(upd.ok === true && upd.status === 'done' && upd.handoffId === h1.id && upd.graphVersion === versionBeforeHandoff + 1,
     `★★ 填回执成功（status/handoffId 落进图，版本 +1，实测 v${upd.graphVersion}）`)
   const graph2 = t.memories.get(opened.graphId)
   assert(graph2.detail.includes('两份来源一致'), '★ 图的展示文本被重渲染（recall 能直接看到进度）')
@@ -3644,7 +3369,14 @@ console.log('== 94d. 任务图（多 agent 协作）：开图 / 填回执 / 收�
     '★★ [V6-07] 同一个 handoff 交给另一个分工 → 拒绝（谁交付什么必须机械可核对）')
 
   // closeTask：b 没有回执 → 如实标未完成；scratch 默认丢弃、keep 的保留
+  const legacyScratch = await t.remember({ content: '旧交接草稿', summary: '旧交接草稿', tags: [tag, 'assign:a', 'scratch'], sessionId: SID })
+  t.memories.get(h1.id).tags = [`task=${opened.taskId}`, 'assign=a']
+  t.memories.get(h1.id).version += 1
+  t.memories.get(legacyScratch.id).tags = [`task=${opened.taskId}`, 'assign=a', 'scratch']
+  t.memories.get(legacyScratch.id).version += 1
   const closed = await t.closeTask({ taskId: opened.taskId, conclusion: '资料一可信、资料二待补', sessionId: SID })
+  assert(closed.unlabeledHandoffs.length === 0, '旧分工标签不误报缺标签')
+  assert(t.memories.get(legacyScratch.id)?.layer === 'cold', '旧分工标签保护未挂接的交接草稿')
   assert(closed.ok === true && closed.longTermId, '★ 收尾成功并给出长期结论 id')
   assert(closed.graphId === opened.graphId, '★★ 收尾回执带任务图 graphId')
   assert(closed.missing.length === 1 && closed.missing[0].id === 'b', `★★ 没有回执的分工如实标未完成（实测 ${JSON.stringify(closed.missing.map((m) => m.id))}）`)
@@ -3699,9 +3431,18 @@ console.log('== 94e. 孤儿任务图回收：闲置超过窗口 → 强制归档
   // 甲：开完就没有任何进展（会被回收）
   const t1 = await st.openTask({ goal: '会被遗忘的任务', assignments: [{ id: 'a', task: '做事' }], sessionId: SID })
   const h1 = await st.remember({ content: 'x', summary: '甲的交接', tags: [`${TASK_TAG_PREFIX}${t1.taskId}`, 'assign:a'], sessionId: SID })
-  await st.updateTask({ taskId: t1.taskId, assign: 'a', status: 'done', handoffId: h1.id, sessionId: SID })
+  const legacyRecord = st.memories.get(h1.id)
+  legacyRecord.tags = [`task=${t1.taskId}`, 'assign=wrong']
+  const submitLegacy = () => st.updateTask({ taskId: t1.taskId, assign: 'a', status: 'done', handoffId: h1.id, sessionId: SID })
+  assert(!(await submitLegacy()).ok, '旧标签交接仍拒绝错误的分工')
+  legacyRecord.tags = [`task=${t1.taskId}`, 'assign=a']
+  legacyRecord.version += 1
+  assert((await submitLegacy()).ok, '接受任务与分工一致的旧标签交接')
   // 甲最后一次活动推到"很久以前"，模拟真被遗忘
   const g1 = st.memories.get(t1.graphId)
+  g1.tags = g1.tags.map(tag => tag === `task:${t1.taskId}` ? `task=${t1.taskId}` : tag)
+  assert(st.findTaskGraph(t1.taskId)?.id === g1.id, '旧任务图可按任务 ID 定位')
+  assert(collectOpenTaskIds(st.memories.values()).has(t1.taskId), '旧任务图仍进入开放任务保护集合')
   g1.task.lastActivityAt = Date.now() - 8 * 24 * 3600 * 1000
   g1.version += 1
   // 乙：刚开、且 1 小时前还有活动（不该被回收）
@@ -3720,11 +3461,18 @@ console.log('== 94e. 孤儿任务图回收：闲置超过窗口 → 强制归档
     `★★ 只回收"真被遗忘"的那张（实测 scanned=${r.scanned} archived=${r.archived.map((x) => x.taskId).join(',') || '无'}）`)
   assert(r.archived[0].idleHours >= 8 * 24 - 1, `★ 回执里写出闲置了多少小时（实测 ${r.archived[0].idleHours}）`)
 
-  const lt = st.memories.get(r.archived[0].longTermId)
-  assert(lt.tags.includes(TASK_EXPIRED_TAG), '★★ 强制归档的长期结论带 expired 标签（可单独筛出来复核）')
-  assert(String(lt.summary).includes('超时强制归档'), '★★ summary 明说"超时强制归档"，不假装任务完成了')
-  assert(lt.detail.includes('超时未收尾') && lt.detail.includes('■ 归档方式：过期强制归档'), '★★ 正文写清归档方式与超时事实')
-  assert(lt.detail.includes('甲的交接') === false, '★ 正文里不含交接全文（只留 handoff id，正文在记忆里）')
+  assert(!r.archived[0].longTermId && r.archived[0].graphId === t1.graphId, '回收只归档原图，不生成收尾结论')
+  assert(st.renderTaskBrief(t1.taskId).includes('未收尾（已归档）'), '原图明确显示未收尾')
+  assert(st.memories.get(t1.graphId).detail.includes('未收尾，已归档'), '归档状态也写入原图详情')
+  assert(st.memories.get(t1.graphId).task.reclaimedAt > 0, '保留回收时间')
+  assert(st.memories.get(t1.graphId).task.assignments[0].handoffId === h1.id, '原交接引用不变')
+  assert(st.memories.get(h1.id).layer === 'cold' && st.memories.get(h1.id).tags.includes(`task=${t1.taskId}`), '回收归档旧标签交接，不改写标签')
+  const reloaded = new MemoryStore(path.join(dir, 'x94e', 'memory.json'))
+  await reloaded.load()
+  const persisted = reloaded.findTaskGraph(t1.taskId)
+  assert(persisted?.id === t1.graphId && persisted.task.reclaimedAt === r.archived[0].reclaimedAt, '重新加载仍可按原 ID 定位已归档任务图')
+  assert(reloaded.renderTaskBrief(t1.taskId).includes('未收尾（已归档）'), '重新加载后仍区分未收尾和正常结案')
+  assert(reloaded.memories.get(h1.id)?.detail === 'x' && persisted?.task.assignments[0].handoffId === h1.id, '重新加载后交接正文与原引用仍可读')
 
   const g1after = st.memories.get(t1.graphId)
   assert(g1after.tags.includes(TASK_CLOSED_TAG) && g1after.tags.includes(TASK_EXPIRED_TAG) && !g1after.tags.includes(TASK_OPEN_TAG),
@@ -4181,6 +3929,54 @@ console.log('== 94p. 任务图评审闸门：计划批准 / 证据 / 返工 / �
 {
   const tm = new MemoryStore(path.join(dir, 'x94p', 'memory.json'))
   await tm.load()
+  const scoped = await tm.openTask({ sessionId: 'main', goal: '限定评审范围', reviewGates: [
+    { id: 'core', stage: 'final', criteria: '必审' }, { id: 'extra', stage: 'final', criteria: '选审', required: false },
+  ] })
+  const scopeAction = (action, extra = {}) => tm.taskGate({ taskId: scoped.taskId, sessionId: 'main', action, ...extra })
+  const assignScope = reviewerGateIds => scopeAction('assign-reviewer', { reviewerSessionId: 'reviewer', reviewerGateIds })
+  for (const ids of [[], ['missing'], ['extra'], ['core', 'core'], 'core']) {
+    assert(!(await assignScope(ids)).ok, `拒绝无效或遗漏必审关卡的范围：${JSON.stringify(ids)}`)
+  }
+  assert((await assignScope(['core'])).ok && tm.renderTaskBrief(scoped.taskId).includes('授权关卡：core'), '简报明确显示授权范围')
+  const scopePlan = tm.findOpenTask(scoped.taskId).task.review.planVersion
+  await scopeAction('approve-plan', { sessionId: 'reviewer', planVersion: scopePlan })
+  const extraSubmit = await scopeAction('submit', { gateId: 'extra', claims: '提交可选证据' })
+  const beforeScope = tm.findOpenTask(scoped.taskId)
+  const wrongVerdict = await scopeAction('verdict', { gateId: 'extra', verdict: 'pass', sessionId: 'reviewer',
+    submissionId: beforeScope.task.review.gates[1].submissionId })
+  assert(extraSubmit.ok && !wrongVerdict.ok && tm.findOpenTask(scoped.taskId).version === beforeScope.version, '指定评审不能越范围裁决已提交关卡')
+  await scopeAction('submit', { gateId: 'core', claims: '提交必审证据' })
+  const allowed = await scopeAction('verdict', { gateId: 'core', verdict: 'pass', sessionId: 'reviewer',
+    submissionId: tm.findOpenTask(scoped.taskId).task.review.gates[0].submissionId })
+  const scopeRecord = action => [...tm.memories.values()].find(m => m.graphId === scoped.graphId && m.reviewEvent?.action === action)
+  const scopeApproval = scopeRecord('approve-plan')
+  const approvalWriter = new MemoryStore(tm.dataFile)
+  await approvalWriter.load()
+  const revokeApproval = approvalWriter.memories.get(scopeApproval.id)
+  revokeApproval.source = 'deprecated'
+  revokeApproval.version++
+  await approvalWriter.save()
+  const invalidSubmit = await scopeAction('submit', { gateId: 'extra', claims: '批准失效' })
+  assert(!invalidSubmit.ok, '锁内拒绝另一实例已作废批准后的送审')
+  const restoredApproval = approvalWriter.memories.get(scopeApproval.id)
+  restoredApproval.source = 'internal'
+  restoredApproval.version++
+  await approvalWriter.save()
+  await tm.refreshFromDisk()
+  const scopePass = scopeRecord('verdict')
+  scopePass.source = 'deprecated'
+  scopePass.version++
+  await tm.save()
+  const resubmitted = await scopeAction('submit', { gateId: 'core', claims: '裁决作废后重新提交' })
+  assert(resubmitted.ok, '作废通过裁决后允许重新送审')
+  const newId = tm.findOpenTask(scoped.taskId).task.review.gates[0].submissionId
+  const renew = () => scopeAction('verdict', { gateId: 'core', sessionId: 'reviewer', verdict: 'pass', submissionId: newId })
+  scopeRecord('approve-plan').source = 'deprecated'
+  const invalidVerdict = await renew()
+  assert(!invalidVerdict.ok && tm.findOpenTask(scoped.taskId).task.review.gates[0].status === 'submitted', '批准失效不能裁决且保留原提交')
+  scopeRecord('approve-plan').source = 'internal'
+  assert((await renew()).ok, '有效批准恢复后可以裁决新提交')
+  assert(allowed.ok && (await tm.closeTask({ taskId: scoped.taskId, sessionId: 'main', conclusion: '范围内通过' })).ok, '范围内裁决可收尾')
   const opened = await tm.openTask({
     goal: '带评审闸门的任务',
     assignments: [{ id: 'a', task: '执行' }],
@@ -4205,8 +4001,16 @@ console.log('== 94p. 任务图评审闸门：计划批准 / 证据 / 返工 / �
     taskId: opened.taskId, action: 'revise-plan', sessionId: 'main',
   })
   assert(removeReview.ok === false, 'revise-plan 不能把评审计划删空')
+  assert(!(await tm.taskGate({ taskId: opened.taskId, action: 'approve-plan', sessionId: 'reviewer' })).ok, '未指派时不能批准')
+  assert((await tm.taskGate({ taskId: opened.taskId, action: 'assign-reviewer', reviewerSessionId: 'reviewer', sessionId: 'main' })).ok, '创建者指定评审')
+ assert(!(await tm.taskGate({ taskId: opened.taskId, action: 'approve-plan', sessionId: 'other' })).ok, '其他会话不能批准')
+  const planVersion = tm.findOpenTask(opened.taskId).task.review.planVersion
+  assert(tm.renderTaskBrief(opened.taskId).includes(planVersion), '评审打开图可读取计划版本')
+  await tm.taskGate({ taskId: opened.taskId, action: 'assign-reviewer', reviewerSessionId: 'reviewer', sessionId: 'main' })
+  assert(!(await tm.taskGate({ taskId: opened.taskId, action: 'approve-plan', sessionId: 'reviewer', planVersion })).ok, '重新指派后拒绝旧计划版本')
   const approved = await tm.taskGate({
     taskId: opened.taskId, action: 'approve-plan', sessionId: 'reviewer',
+    planVersion: tm.findOpenTask(opened.taskId).task.review.planVersion,
   })
   assert(approved.ok === true && approved.planStatus === 'approved', '评审会话批准计划')
   const submitted = await tm.taskGate({
@@ -4218,25 +4022,229 @@ console.log('== 94p. 任务图评审闸门：计划批准 / 证据 / 返工 / �
     taskId: opened.taskId, gateId: 'G1', action: 'verdict', verdict: 'pass', sessionId: 'main',
   })
   assert(selfVerdict.ok === false, '主模型不能自己下 verdict')
-  const badRework = await tm.taskGate({
-    taskId: opened.taskId, gateId: 'G1', action: 'verdict', verdict: 'rework', sessionId: 'reviewer',
+ const badRework = await tm.taskGate({
+   taskId: opened.taskId, gateId: 'G1', action: 'verdict', verdict: 'rework', sessionId: 'reviewer',
+    submissionId: tm.findOpenTask(opened.taskId).task.review.gates[0].submissionId,
   })
   assert(badRework.ok === false, 'rework 必须说明 failedCriteria/missingEvidence')
   const rework = await tm.taskGate({
     taskId: opened.taskId, gateId: 'G1', action: 'verdict', verdict: 'rework',
     missingEvidence: ['失败路径日志'], sessionId: 'reviewer',
+    submissionId: tm.findOpenTask(opened.taskId).task.review.gates[0].submissionId,
   })
   assert(rework.ok === true && rework.gateStatus === 'rework' && rework.reworkCount === 1, '评审可要求返工并计数')
+  const previousSubmissionId = tm.findOpenTask(opened.taskId).task.review.gates[0].submissionId
   await tm.taskGate({
     taskId: opened.taskId, gateId: 'G1', action: 'submit',
     claims: '补了日志', evidenceIds: ['test-1', 'log-2'], sessionId: 'main',
   })
+  const activeSubmissionId = tm.findOpenTask(opened.taskId).task.review.gates[0].submissionId
+  const staleReviewer = new MemoryStore(tm.dataFile)
+  await staleReviewer.load()
+  const staleGate = staleReviewer.findOpenTask(opened.taskId).task.review.gates[0]
+  const afterResubmit = tm.findOpenTask(opened.taskId).task.review
+  const priorRework = afterResubmit.gates[0].previousRework
+  assert(priorRework.submissionId === previousSubmissionId && priorRework.reviewedBySession === 'reviewer' &&
+    priorRework.reviewedPlanVersion === afterResubmit.planVersion && Number.isFinite(priorRework.reviewedAt), '重新提交保留旧返工裁决的来源与版本')
+  assert(!afterResubmit.gates[0].reviewedBySession, '旧评审署名不出现在新提交的当前裁决上')
+  const verdictBase = { taskId: opened.taskId, gateId: 'G1', action: 'verdict', verdict: 'pass' }
+  assert(!(await tm.taskGate({ ...verdictBase, sessionId: 'reviewer', submissionId: previousSubmissionId })).ok, '旧提交的裁决不能应用到新提交')
+  assert(!(await tm.taskGate({ ...verdictBase, sessionId: 'reviewer' })).ok, '缺提交版本不能裁决')
+  assert(!(await tm.taskGate({ ...verdictBase, sessionId: 'other', submissionId: activeSubmissionId })).ok, '非指定会话不能裁决当前提交')
+  const reportCase = async mode => {
+    const db = new MemoryStore(path.join(dir, 'report-' + mode, 'memory.json'))
+    await db.load()
+    const { taskId } = await db.openTask({ sessionId: 'owner', goal: '评审依据失效',
+      reviewGates: [{ id: 'G', stage: 'final', criteria: '有证据' },
+        { id: 'aux', stage: 'milestone', criteria: '可选', required: false }] })
+    const act = (action, sessionId, opts = {}) => db.taskGate({ taskId, gateId: 'G', action, sessionId, ...opts })
+    await act('assign-reviewer', 'owner', { reviewerSessionId: 'reviewer' })
+    await act('approve-plan', 'reviewer', { planVersion: db.findOpenTask(taskId).task.review.planVersion })
+    await act('submit', 'owner', { claims: '完成' })
+    const { id } = await db.remember({ sessionId: 'reviewer', content: '报告', summary: '独立记录', tags: [`task:${taskId}`, 'scratch', 'keep'] })
+    const submissionId = db.findOpenTask(taskId).task.review.gates[0].submissionId
+    const accepted = await act('verdict', 'reviewer', { submissionId, verdict: 'pass', reportId: id })
+    assert(accepted.ok, `有效保留报告可引用：${mode}`)
+    const invalidate = async () => {
+      const writer = new MemoryStore(db.dataFile)
+      await writer.load()
+      const record = writer.memories.get(id)
+      record.source = 'deprecated'
+      record.version++
+      await writer.save()
+    }
+    if (mode === 'race') {
+      const save = db.save.bind(db)
+      db.save = async commit => { db.save = save; await invalidate(); return save(commit) }
+    } else {
+      await invalidate()
+      await db.refreshFromDisk()
+      const brief = db.renderTaskBrief(taskId)
+      assert(brief.includes('G［待重审］') && brief.includes(`报告 ${id}`), '失效报告保留历史引用但简报标待重审')
+      const receipt = await act('submit', 'owner', { gateId: 'aux', claims: '可选材料' })
+      assert(receipt.ok && receipt.blockedGates.length === 1 && receipt.blockedGates[0].id === 'G' &&
+        receipt.blockedGates[0].status === '待重审', '其他关卡回执不能漏报已失效的必审关卡')
+      if (mode === 'abandon') {
+        const abandoned = await db.closeTask({ taskId, sessionId: 'owner', abandoned: true })
+        const gate = abandoned.review?.gates[0]
+        assert(abandoned.ok && gate?.status === '待重审' && !gate.verdict, '明确放弃回执不误报失效裁决为通过')
+        return
+      }
+    }
+    const result = await db.closeTask({ taskId, sessionId: 'owner', conclusion: '不能收尾' })
+    await db.refreshFromDisk()
+    assert(!result.ok && db.findOpenTask(taskId), `报告作废阻止结案：${mode}`)
+    assert((await act('submit', 'owner', { claims: '修订' })).ok, `报告作废后允许重提：${mode}`)
+  }
+  await reportCase('before')
+  await reportCase('race')
+  await reportCase('abandon')
+  const report = await tm.remember({ content: '评审报告正文', summary: '独立报告', tags: [`task:${opened.taskId}`], sessionId: 'reviewer' })
+  const foreignReport = await tm.remember({ content: '非评审报告', summary: '其他会话报告', tags: [`task:${opened.taskId}`], sessionId: 'main' })
+  assert(!(await tm.taskGate({ ...verdictBase, reportId: foreignReport.id, sessionId: 'reviewer', submissionId: activeSubmissionId })).ok, '拒绝引用其他会话的报告')
+  const reportFixture = tags => tm.remember({ content: '临时报告', summary: '引用有效性', tags: [`task:${opened.taskId}`, ...tags], sessionId: 'reviewer' })
+  const volatileReport = await reportFixture(['scratch'])
+  const doomedReport = await reportFixture([])
+  const oldReader = new MemoryStore(tm.dataFile)
+  await oldReader.load()
+  const submitReport = (store, reportId) => store.taskGate({ ...verdictBase, reportId, sessionId: 'reviewer', submissionId: activeSubmissionId })
+  const doomed = tm.memories.get(doomedReport.id)
+  doomed.source = 'deprecated'
+  doomed.version++
+  await tm.save()
+  const staleReportVerdict = await submitReport(oldReader, doomedReport.id)
+  const checked = new MemoryStore(tm.dataFile)
+  await checked.load()
+  assert(!staleReportVerdict.ok && checked.findOpenTask(opened.taskId).task.review.gates[0].status === 'submitted' &&
+    ![...checked.memories.values()].some(m => m.reviewEvent?.reportId === doomedReport.id), '另一实例作废报告后不得落盘裁决或独立事件')
+  const rejectedScratch = await submitReport(tm, volatileReport.id)
+  assert(!rejectedScratch.ok && rejectedScratch.reason.includes('keep'), '拒绝引用收尾将丢弃的 scratch 报告')
   const pass = await tm.taskGate({
     taskId: opened.taskId, gateId: 'G1', action: 'verdict', verdict: 'pass', sessionId: 'reviewer',
+    reportId: report.id,
+    submissionId: tm.findOpenTask(opened.taskId).task.review.gates[0].submissionId,
   })
   assert(pass.ok === true && pass.blockedGates.length === 0, 'G1 通过后无未过必过 gate')
-  const closed = await tm.closeTask({ taskId: opened.taskId, conclusion: '评审通过', sessionId: 'main' })
+  assert(tm.renderTaskBrief(opened.taskId).includes(`报告 ${report.id}`), '评审历史显示独立报告引用')
+  const staleVerdict = await staleReviewer.taskGate({ ...verdictBase, verdict: 'rework', missingEvidence: ['过期意见'],
+    submissionId: activeSubmissionId, sessionId: 'reviewer' })
+  assert(!staleVerdict.ok && staleGate.status === 'submitted', '旧实例裁决提交时被拒绝，未修改本地任务图')
+  const diskReview = new MemoryStore(tm.dataFile)
+  await diskReview.load()
+  assert(diskReview.findOpenTask(opened.taskId).task.review.gates[0].verdict === 'pass', '旧实例不能覆盖已落盘的有效裁决')
+  const sameVersion = new MemoryStore(tm.dataFile)
+  await sameVersion.load()
+  const newerGraph = tm.findOpenTask(opened.taskId)
+  const unchangedVersion = newerGraph.version
+  newerGraph.task.notes = '同版本的新内容'
+  await tm.save()
+  const sameVersionReview = sameVersion.findOpenTask(opened.taskId).task.review
+  const sameVersionResult = await sameVersion.taskGate({ taskId: opened.taskId, action: 'reject-plan',
+    sessionId: 'reviewer', planVersion: sameVersionReview.planVersion })
+  await diskReview.refreshFromDisk()
+  const sameVersionDisk = diskReview.findOpenTask(opened.taskId)
+  assert(!sameVersionResult.ok && sameVersionDisk.version === unchangedVersion &&
+    sameVersionDisk.task.notes === '同版本的新内容' && sameVersionDisk.task.review.planStatus === 'approved', '版本号相同时也拒绝覆盖已变更的磁盘图')
+  const reviewed = tm.findOpenTask(opened.taskId).task.review
+  assert(reviewed.gates[0].reviewedBySession === 'reviewer' && reviewed.gates[0].reviewedPlanVersion === reviewed.planVersion, '裁决记录评审会话和计划版本')
+  assert(reviewed.gates[0].reviewedSubmissionId === activeSubmissionId, '裁决独立记录其对应的提交版本')
+  for (const key of ['reviewedSubmissionId', 'reviewedPlanVersion', 'reviewedBySession']) {
+    const gate = tm.findOpenTask(opened.taskId).task.review.gates[0]
+    const original = gate[key]
+    gate[key] = 'stale-binding'
+    const staleClose = await tm.closeTask({ taskId: opened.taskId, conclusion: '不可收尾', sessionId: 'main' })
+    assert(!staleClose.ok && staleClose.blockedGates?.[0]?.id === 'G1', `收尾拒绝失配裁决：${key}`)
+    assert(staleClose.blockedGates?.[0]?.status === '待重审' && tm.renderTaskBrief(opened.taskId).includes('G1［待重审］'), '失配裁决在收尾回执和简报里均标为待重审')
+    gate[key] = original
+  }
+  const retrySubmit = { taskId: opened.taskId, gateId: 'G1', action: 'submit', claims: '重新送审', sessionId: 'main' }
+  assert(!(await tm.taskGate(retrySubmit)).ok, '当前有效通过仍禁止重复提交')
+  delete tm.findOpenTask(opened.taskId).task.review.gates[0].reviewedSubmissionId
+  assert((await tm.taskGate(retrySubmit)).gateStatus === 'submitted', '无有效绑定的旧通过可重新送审')
+  const retryId = tm.findOpenTask(opened.taskId).task.review.gates[0].submissionId
+  assert(retryId !== activeSubmissionId && (await tm.taskGate({ ...verdictBase, submissionId: retryId, sessionId: 'reviewer' })).ok, '重提生成新版本并可重新裁决')
+  for (const action of ['approve-plan', 'verdict']) {
+    const record = [...tm.memories.values()].find(m => m.graphId === opened.graphId && m.reviewEvent?.action === action &&
+      (action !== 'verdict' || m.reviewEvent.submissionId === retryId))
+    const source = record.source
+    record.source = 'deprecated'
+    const noEvidence = await tm.closeTask({ taskId: opened.taskId, conclusion: '不可收尾', sessionId: 'main' })
+    assert(!noEvidence.ok, `收尾要求有效的独立记录：${action}`)
+    assert(tm.renderTaskBrief(opened.taskId).includes('G1［待重审］'), `简报同步标记缺失的评审依据：${action}`)
+    record.source = source
+    const author = record.sessionId
+    record.sessionId = 'unrelated-session'
+    const mismatchedAuthor = await tm.closeTask({ taskId: opened.taskId, conclusion: '不可收尾', sessionId: 'main' })
+    assert(!mismatchedAuthor.ok && tm.renderTaskBrief(opened.taskId).includes('G1［待重审］'), `签名与记录会话不一致不能放行：${action}`)
+    record.sessionId = author
+  }
+  const evidenceWriter = new MemoryStore(tm.dataFile)
+  await evidenceWriter.load()
+  const passEvent = [...evidenceWriter.memories.values()].find(m => m.graphId === opened.graphId && m.reviewEvent?.submissionId === retryId)
+  const persistClose = tm.save.bind(tm)
+  tm.save = async commit => {
+    passEvent.source = 'deprecated'
+    passEvent.version += 1
+    await evidenceWriter.save()
+    return persistClose(commit)
+  }
+  const raced = await tm.closeTask({ taskId: opened.taskId, conclusion: '拒绝过期证据', sessionId: 'main' })
+  assert(!raced.ok && tm.findOpenTask(opened.taskId), '收尾持锁复核另一实例刚作废的评审证据')
+  tm.save = persistClose
+  const restoredEvent = evidenceWriter.memories.get(passEvent.id)
+  restoredEvent.source = 'internal'
+  restoredEvent.version += 1
+  await evidenceWriter.save()
+  const staleCloser = new MemoryStore(tm.dataFile)
+  await staleCloser.load()
+  const concurrent = await Promise.all([
+    tm.closeTask({ taskId: opened.taskId, conclusion: '评审通过', sessionId: 'main' }),
+    staleCloser.closeTask({ taskId: opened.taskId, conclusion: '并发收尾', sessionId: 'main' }),
+  ])
+  const closed = concurrent.find(result => result.ok) || {}
+  assert(concurrent.filter(result => result.ok).length === 1, '双实例并发收尾只成功一次')
+  const closedDisk = new MemoryStore(tm.dataFile)
+  await closedDisk.load()
+  assert([...closedDisk.memories.values()].filter(m => m.graphId === opened.graphId && m.category === 'event').length === 1, '磁盘没有重复收尾结论')
   assert(closed.ok === true && closed.review.planStatus === 'approved', '所有必过 gate 通过后可收尾')
+  const duplicateClose = await staleCloser.closeTask({ taskId: opened.taskId, conclusion: '重复收尾', sessionId: 'main' })
+  assert(!duplicateClose.ok && !staleCloser.findOpenTask(opened.taskId), '旧实例收尾前刷新并发现任务已经关闭')
+  const revoked = await tm.openTask({ goal: '计划撤回后不可裁决', sessionId: 'main', reviewGates: [{id:'G1', stage:'final', criteria:'check'}] })
+  const rg = (action, sessionId, extra = {}) => tm.taskGate({ taskId: revoked.taskId, gateId: 'G1', action, sessionId, ...extra })
+  assert((await rg('assign-reviewer', 'main', { reviewerSessionId:'reviewer' })).ok, '指派评审后可走撤回用例')
+  const revokedPlan = tm.findOpenTask(revoked.taskId).task.review.planVersion
+  assert((await rg('approve-plan', 'reviewer', { planVersion: revokedPlan })).ok, '撤回用例先批准计划')
+  assert((await rg('submit', 'main', { claims:'submitted evidence' })).ok, '撤回用例先提交证据')
+  const revokedSubmission = tm.findOpenTask(revoked.taskId).task.review.gates[0].submissionId
+  const preRevisionReviewer = new MemoryStore(tm.dataFile)
+  await preRevisionReviewer.load()
+  assert((await rg('reject-plan', 'reviewer', { planVersion: revokedPlan })).ok, '指定评审可拒绝该计划')
+  const rejectedVersion = tm.findOpenTask(revoked.taskId).version
+  assert((await rg('reject-plan', 'reviewer', { planVersion: revokedPlan })).already === true &&
+    tm.findOpenTask(revoked.taskId).version === rejectedVersion, '重复拒绝同一计划不会再次改写任务图')
+  assert(!(await rg('verdict', 'reviewer', { submissionId: revokedSubmission, verdict:'pass' })).ok, '计划被拒后，当前提交也不能通过')
+  assert((await rg('revise-plan', 'main', { reviewGates: [{ id:'G1', stage:'final', criteria:'revised criteria' }] })).ok, '创建者落盘修订计划')
+  const outdated = await preRevisionReviewer.taskGate({ taskId: revoked.taskId, gateId:'G1', action:'verdict', verdict:'pass',
+    submissionId: revokedSubmission, sessionId:'reviewer' })
+  assert(!outdated.ok, '旧实例不能裁决已被修订计划替代的提交')
+  const revisedDisk = new MemoryStore(tm.dataFile)
+  await revisedDisk.load()
+  const revisedReview = revisedDisk.findOpenTask(revoked.taskId).task.review
+  assert(revisedReview.planVersion !== revokedPlan && revisedReview.gates[0].criteria === 'revised criteria' &&
+    revisedReview.gates[0].status !== 'passed', '磁盘保留修订计划且没有旧通过裁决')
+  const revisedGraph = revisedDisk.findOpenTask(revoked.taskId)
+  const history = [...revisedDisk.memories.values()].filter(m => m.kind === 'task-review-event' && m.graphId === revisedGraph.id)
+    .map(m => m.reviewEvent)
+  assert(!revisedGraph.task.reviewHistory && revisedDisk.renderTaskBrief(revoked.taskId).includes('评审历史（2）'), '独立意见落盘并在简报合成')
+  assert(!revisedDisk.recall({ includeArchives: true, limit: 50 }).some(m => m.graphId === revisedGraph.id && !m.summary), '内部评审事件不进入召回')
+  assert(!revisedDisk.fansearchCorpus().some(m => m.kind === 'task-review-event'), '内部评审事件不进入联想语料')
+  assert(history?.length === 2 && history[0].action === 'approve-plan' && history[1].action === 'reject-plan' &&
+    history.every(entry => entry.planVersion === revokedPlan && entry.reviewerSessionId === 'reviewer'),
+    '计划修订保留原评审决定，且冲突裁决不入历史')
+  const revokedReview = tm.findOpenTask(revoked.taskId).task.review
+  Object.assign(revokedReview.gates[0], { status: 'passed', verdict: 'pass', reviewedSubmissionId: revokedSubmission,
+    reviewedPlanVersion: revokedPlan, reviewedBySession: 'reviewer' })
+  assert(tm.renderTaskBrief(revoked.taskId).includes('G1［待重审］'), '计划撤回后即使绑定匹配也不显示通过')
 
   const abandonedTask = await tm.openTask({
     goal: '放弃的评审任务', assignments: [], reviewGates: [{ id: 'G1', stage: 'final', criteria: 'x' }], sessionId: 'main',
@@ -4372,6 +4380,11 @@ console.log('== 95c. 会话存档型巨物：默认不返回，显式 includeArc
   assert(!onlyDefault.some((m) => m.id === big.id), '★★ 默认不返回存档（即使只有它匹配；无匹配时会话兜底仍可返回小记录）')
   const onlyAll = st.recall({ query: '会话存档 filler', limit: 2, includeArchives: true })
   assert(onlyAll.some((m) => m.id === big.id), '★★ 显式要存档时照样召得回（不是删掉）')
+  const card = await st.remember({ summary: '归档事实卡检查', content: '历史片段', tags: ['compaction-snapshot'] })
+  assert(!st.recall({ tags: ['compaction-snapshot'] }).some(m => m.id === card.id), '默认召回排除折叠事实卡')
+  assert(!st.fansearchCorpus().some(m => m.id === card.id), '联想语料排除折叠事实卡')
+  assert(st.recall({ tags: ['compaction-snapshot'], includeArchives: true }).some(m => m.id === card.id), '显式召回保留折叠事实卡')
+  assert((await st.open(card.id))?.detail === '历史片段', '仍可按 ID 打开折叠事实卡')
 }
 
 console.log('== 95b. validationBySession：隔离验证结论按子会话精确取回（新宿主路径的关键一环）==')
@@ -4556,7 +4569,7 @@ console.log('== 97. ★ F-4 规则⑧补全三类 + 全部提示行不含字面�
   assert(rule19.includes('开图后') && rule19.includes('记忆 id') && rule19.includes('不要把上下文抄进 prompt'),
     '★★ ⑲ 规定"派活只给图的记忆 id、不抄上下文"（这是这一节的核心政策）')
   const rule20 = lines97.find((l) => l.startsWith('⑳')) || ''
-  assert(rule20.includes('task=<taskId>') && rule20.includes('assign=<分工id>'),
+  assert(rule20.includes('task:<taskId>') && rule20.includes('assign:<分工id>'),
     '★★ ⑳ 规定子代理写回记忆的标签（task + assign），否则主模型按 taskId 收不回来')
   assert(rule20.includes('短时') && rule20.includes('不要自己写进长期层'),
     '★★ ⑳ 规定任务结论只进短时层（收尾由主模型做）—— 这是防子代理污染长期记忆的那条')
@@ -5006,8 +5019,10 @@ console.log('== 99. F-8：触发下沉到「失败刚被修好」那一刻 ==')
     )
 
   // 前置：回扫能取到"最后一个失败结果事件"的 seq（提示里要靠它给模型一个可照抄的来源）
-  assert(findLastFailureSeq(mkSessionWith('s-x', [[2, 'boom'], [5, 'boom2']])) === 5, '[F8] ★ 回扫取到最后一个失败结果事件的 seq')
-  assert(findLastFailureSeq(null) === null, '[F8] ★ 没有会话日志 → 不猜 seq（返回 null，提示照发）')
+  assert(await findLastFailureSeq(mkSessionWith('s-x', [[2, 'boom'], [5, 'boom2']])) === 5, '[F8] ★ 回扫取到最后一个失败结果事件的 seq')
+  const partialLog = { seq: 8, readEvents: async () => [failEvent(7, 'boom')] }
+  assert(await findLastFailureSeq(partialLog, { maxScan: 3 }) === null, '[F8] 事件范围不完整时不推算来源序号')
+  assert(await findLastFailureSeq(null) === null, '[F8] ★ 没有会话日志 → 不猜 seq（返回 null，提示照发）')
   // ★ 构造器出口必须过 plain()：把带字面星号的入参喂进去，出来的文本里不许有星号。
   //   （只断言"没有星号"是装饰性的 —— 这条用带 ** 的入参，去掉 plain() 就会挂。）
   const dirty99 = buildSkillProposalHint({ reason: '**连续 3 次**工具失败', sessionId: 'session-**x**', seq: 12 })
@@ -5142,16 +5157,21 @@ console.log('== 101. F-10：反例必须可溯源（机械校验 + 原文交给�
 
   // 核实：有日志时按 seq 取原文；取不到就降级并**明说**未核实
   const sess101 = mkSessionWith('session-f10', [[3, 'pip and npm cache are blocked, do not retry（F-10 反例原文）']])
-  const res101 = resolveSourceRef(okRef101, { session: sess101 })
+  const res101 = await resolveSourceRef(okRef101, { session: sess101 })
   assert(res101.verified === true && res101.text.includes('do not retry'), '[F10] ★★ 有日志 → 按 seq 取到原文（这就是交给验证者的东西）')
-  const noSess101 = resolveSourceRef(okRef101, { session: null })
+  const noSess101 = await resolveSourceRef(okRef101, { session: null })
   assert(
     noSess101.verified === false && noSess101.exists === null && noSess101.note.includes('未核实'),
     '[F10] ★★ 取不到日志 → 降级且明确标注"来源未核实"（不假装核实过）'
   )
-  const oob101 = resolveSourceRef(parseSourceRef(srcRef('session-f10', 99)), { session: sess101 })
+  const oob101 = await resolveSourceRef(parseSourceRef(srcRef('session-f10', 99)), { session: sess101 })
   assert(oob101.exists === false, '[F10] ★★ 日志在手却查不到该 seq → exists=false（据此拒，已实测 99 超出日志长度 4）')
-  assert(findLastFailureSeq(sess101) === 3, '[F10] 前置：该夹具的失败事件确实在 seq=3')
+  const failedRead101 = await resolveSourceRef(okRef101, { session: { ...sess101, readEvents: async () => { throw new Error('read failed') } } })
+  assert(failedRead101.exists === null && !failedRead101.verified, '[F10] 读取失败不是事件不存在')
+  let unidentifiedReads101 = 0
+  const unidentified101 = await resolveSourceRef(okRef101, { session: { ...sess101, id: undefined, readEvents: async () => { unidentifiedReads101++ } } })
+  assert(unidentified101.exists === null && !unidentified101.verified && unidentifiedReads101 === 0, '[F10] 缺少会话身份时不读日志、不核实来源')
+  assert(await findLastFailureSeq(sess101) === 3, '[F10] 前置：该夹具的失败事件确实在 seq=3')
 
   // 端到端：拒 → 拒 → 通过（并把原文交给验证者）
   const root101 = path.join(dir, 'x101', 'skills')
@@ -5398,20 +5418,20 @@ if (process.env.MNEMOS_F3_NO_PERTURB === '1') {
   )
 }
 
-console.log('== 104. ★ F-15 结构性修复：20 个工具的"声明 vs 实际"共用一份形状表，且被测试盯住 ==')
+console.log('== 104. ★ F-15 结构性修复：22 个工具的"声明 vs 实际"共用一份形状表，且被测试盯住 ==')
 {
-  // ── ① 表本身：20 个工具一个不少 ──
+  // ── ① 表本身：22 个工具一个不少 ──
   const EXPECTED_TOOLS = [
-    'mnemos_remember', 'mnemos_recall', 'mnemos_validate', 'mnemos_curate', 'mnemos_constitution', 'mnemos_delete',
+    'mnemos_remember', 'mnemos_recall', 'mnemos_service', 'mnemos_validate', 'mnemos_curate', 'mnemos_constitution', 'mnemos_delete',
     'mnemos_deprecate', 'mnemos_dormant', 'mnemos_open', 'mnemos_consolidate', 'mnemos_heartbeat',
     'mnemos_maintenance_list', 'mnemos_heartbeat_toggle', 'mnemos_propose_skill',
     // ★ 新增工具必须同时进**三处**：TOOL_OUTPUT_SPECS（形状）、index.js 的注册、以及这份清单
     // ★★ 顺序必须与 **index.js 里工厂函数的源码顺序**一致 —— F-15 的静态切片按相邻工具的
     //    `name: 'xxx'` 字面量切块，顺序错了会把下一个工具的回执字段算到上一个头上
     //    （实测：工具顺序放错时，前一个工具的块会吞掉后一个工具的 render）。
-    'mnemos_task_open', 'mnemos_task_gate', 'mnemos_task_update', 'mnemos_task_close', 'mnemos_task_done', 'mnemos_task_cite',
+    'mnemos_task_open', 'mnemos_task_gate', 'mnemos_task_handoff', 'mnemos_task_update', 'mnemos_task_close', 'mnemos_task_done', 'mnemos_task_cite',
   ]
-  assert(TOOL_NAMES.length === 20, `★★ [F15] 形状表覆盖 20 个工具（实测 ${TOOL_NAMES.length}：${TOOL_NAMES.join(',')}）`)
+  assert(TOOL_NAMES.length === 22, `★★ [F15] 形状表覆盖 22 个工具（实测 ${TOOL_NAMES.length}：${TOOL_NAMES.join(',')}）`)
   assert(
     EXPECTED_TOOLS.every((t) => TOOL_NAMES.includes(t)) && TOOL_NAMES.every((t) => EXPECTED_TOOLS.includes(t)),
     '★★ [F15] 表的键集合 == 实际注册的工具集合（多一个/少一个都挂 —— 新增工具必须同时声明形状）'
@@ -5496,7 +5516,9 @@ console.log('== 104. ★ F-15 结构性修复：20 个工具的"声明 vs 实际
     reviewGates: [{ id: 'G1', stage: 'milestone', criteria: '可复核', requiredEvidence: ['测试结果'] }],
     sessionId: 'sid-task-104',
   })
-  await taskGateSt104.taskGate({ taskId: taskGateOpened104.taskId, action: 'approve-plan', sessionId: 'sid-review-104' })
+  await taskGateSt104.taskGate({ taskId: taskGateOpened104.taskId, action: 'assign-reviewer', reviewerSessionId: 'sid-review-104', sessionId: 'sid-task-104' })
+  await taskGateSt104.taskGate({ taskId: taskGateOpened104.taskId, action: 'approve-plan', sessionId: 'sid-review-104',
+    planVersion: taskGateSt104.findOpenTask(taskGateOpened104.taskId).task.review.planVersion })
   await taskGateSt104.taskGate({
     taskId: taskGateOpened104.taskId, gateId: 'G1', action: 'submit',
     claims: '完成', evidenceIds: ['ev-1'], sessionId: 'sid-task-104',
@@ -5504,9 +5526,18 @@ console.log('== 104. ★ F-15 结构性修复：20 个工具的"声明 vs 实际
   const taskGate104 = await taskGateSt104.taskGate({
     taskId: taskGateOpened104.taskId, gateId: 'G1', action: 'verdict', verdict: 'pass',
     sessionId: 'sid-review-104',
+    submissionId: taskGateSt104.findOpenTask(taskGateOpened104.taskId).task.review.gates[0].submissionId,
   })
 
+  const signed104 = await s104.openTask({ goal: '交接', sessionId: 'owner', assignments: [{ id: 'work', task: 'check' }] })
+  const slot104 = { taskId: signed104.taskId, assign: 'work' }
+  await s104.updateTask({ ...slot104, sessionId: 'owner', workerSessionId: 'worker', status: 'pending' })
+  const receipt104 = await s104.submitHandoff({ ...slot104, sessionId: 'worker', summary: 'result', content: 'details' })
+  assert(receipt104.ok && receipt104.handoffId, '★ [F15] 专用交接工具真实回执')
+  const { createServiceGateway } = await import('../src/service-gateway.js')
+  const { serviceResult } = await import('../src/tool-results.js')
   const REAL_VALUES = {
+    mnemos_service: serviceResult(await createServiceGateway()({action:'list'})),
     mnemos_remember: rememberResult(rA, { superseded: [{ id: 'x', ok: true }], possibleSupersedes: [] }),
     mnemos_recall: recallResult(recalled),
     mnemos_validate: validateResult(false, 'subagents 服务不可用'),
@@ -5524,6 +5555,7 @@ console.log('== 104. ★ F-15 结构性修复：20 个工具的"声明 vs 实际
     // ★ 任务图三件套：真值同样来自真 store（开→填→收都跑过一遍）
     mnemos_task_open: taskOpenResult(taskOpened104),
     mnemos_task_gate: taskGateResult(taskGate104),
+    mnemos_task_handoff: taskHandoffResult(receipt104),
     mnemos_task_update: taskUpdateResult(taskUpdated104),
     mnemos_task_close: taskCloseResult(taskClosed104),
     mnemos_task_done: taskDoneResult(taskDone104),
@@ -5630,13 +5662,13 @@ console.log('== 104. ★ F-15 结构性修复：20 个工具的"声明 vs 实际
     .replace(/\r\n/g, '\n')
   assert(!/schema:\s*\{/.test(idxSrc104), '★★ [F15] index.js 里**没有**任何手写的 output.schema 字面量（形状只能来自 buildOutputSchema）')
   const missingDecl = EXPECTED_TOOLS.filter((t) => !idxSrc104.includes(`buildOutputSchema('${t}')`))
-  assert(missingDecl.length === 0, `★★ [F15] 20 个工具的 output.schema 全部取自形状表（缺：${missingDecl.join(',') || '无'}）`)
+  assert(missingDecl.length === 0, `★★ [F15] 22 个工具的 output.schema 全部取自形状表（缺：${missingDecl.join(',') || '无'}）`)
   // ★ 2026-10-17：断言从"字面完全相等"放宽成"必须以闸门包裹"（允许追加选项，例如 onExecute 钩子）。
   //   本意是**不许绕过闸门**，不是不许加选项 —— 写死字面量会让合法改动误报。
   assert(
     /registerTool\(withToolOutputGate\(tool, \{ onWarn: skillWarn[,\s}]/.test(idxSrc104) &&
       !/registerTool\(make/.test(idxSrc104),
-    '★★ [F15] 20 个工具都过统一出口闸门（不许有绕过闸门的 registerTool(makeXxx(…)) 直连）'
+    '★★ [F15] 22 个工具都过统一出口闸门（不许有绕过闸门的 registerTool(makeXxx(…)) 直连）'
   )
 
   // ★ 每个工具一段块：execute 只许 return <xxx>Result(...)；render 只许读**声明过**的字段。
@@ -5825,22 +5857,19 @@ console.log('== 105. ★★ 注入消息的形状：role/id 必须齐（缺 role
   const srcDir = path.join(pluginRoot, 'src')
   const srcFiles = (await fs.readdir(srcDir)).filter((f) => f.endsWith('.js'))
   const inlineCall = /agent\.(?:inject|followup|steer)\(\s*\{/g
-  const ctorCall = /agent\.(?:inject|followup|steer)\(\s*buildInjectedUserMessage\(/g
   // 只看代码，不看注释（否则"文档里写反例"会自己被判失败 —— 这条断言刚被自己的注释绊过一次）
   const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
   const inlineHits = []
-  let ctorHits = 0
   for (const f of srcFiles) {
     const src = stripComments(await fs.readFile(path.join(srcDir, f), 'utf8'))
     for (const mt of src.matchAll(inlineCall)) inlineHits.push(`${f}: ${mt[0]}`)
-    ctorHits += [...src.matchAll(ctorCall)].length
   }
   assert(inlineHits.length === 0, `★★ src 里没有"手搓 {content, source}"的注入点（命中 ${inlineHits.length} 处${inlineHits.length ? '：' + inlineHits.join(' / ') : ''}）`)
-  assert(ctorHits >= 1, `★★ 注入走构造器（命中 ${ctorHits} 处：折叠提醒）`)
 
   // ── ④ 已知注入点确实改成了构造器（点名核对，防止退回去）──
   const idxSrc = await fs.readFile(path.join(srcDir, 'index.js'), 'utf8')
-  assert(idxSrc.includes('agent.inject(buildInjectedUserMessage('), '★ 折叠提醒注入走构造器（src/index.js）')
+  assert(!/registerSnapshotObserver|compactionTrial|injectReminder:|makeCompactionSnapshot|prune_compaction_snapshots/.test(idxSrc), '停用已退役的快照监听、写入、注入和清理入口')
+  assert(idxSrc.includes('target.followup(buildInjectedUserMessage('), '整理投递继续使用宿主消息构造器')
 }
 
 // ── 106. 信任标签：只提醒，不改召回/写入 ──
@@ -5892,4 +5921,3 @@ console.log(`\n结果：${pass} 通过，${fail} 失败`)
 await writeReport(fail)
 await fs.rm(dir, { recursive: true, force: true })
 process.exit(fail === 0 ? 0 : 1)
-

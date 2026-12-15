@@ -8,6 +8,8 @@
  *  - 不做 user/message 注入；由 post-execute 追加到 tool result content。
  */
 
+import { redactSecrets } from './secret-patterns.js'
+
 const CJK = /[\u3400-\u9fff]/
 
 const CATEGORY_LABEL = {
@@ -336,6 +338,7 @@ export class FanSearchState {
     s.scannedSteps = new Set()
     s.text = ''
     s.userText = ''
+    s.lastTitle = ''
     s.lastRecallCount = null
   }
 
@@ -345,7 +348,7 @@ export class FanSearchState {
   }
 
   onUser(sessionId, text) {
-    this._state(sessionId).userText = String(text || '')
+    this._state(sessionId).userText = redactSecrets(text).slice(0, 800)
   }
 
   onAssistant(sessionId, turn, step, text, hasToolCalls) {
@@ -353,7 +356,7 @@ export class FanSearchState {
     s.turn = Number(turn) || s.turn
     s.step = Number(step) || s.step
     // 工具调用轮常常没有可见文本；不能把上一轮的长文本清空，否则 shouldScan 永远不达标。
-    const next = String(text || '').trim()
+    const next = redactSecrets(text).trim()
     if (next && !s.text.endsWith(next)) {
       s.text = (s.text ? `${s.text}\n${next}` : next).slice(0, 1200)
     }
@@ -374,11 +377,12 @@ export class FanSearchState {
     return new Set(this._state(sessionId).seen)
   }
 
-  shouldScan(sessionId, _opts = {}) {
+  shouldScan(sessionId, { title = '' } = {}) {
     const s = this._state(sessionId)
     if (s.scans >= 3) return false
     const stepKey = `${s.turn}:${s.step}`
     if (s.scannedSteps.has(stepKey)) return false
+    if (title && title !== s.lastTitle && s.toolRounds >= 3) return true
     // 范检索不承担防错职责；只有“正常召回明显极少”才提前触发。
     if (s.lastRecallCount !== null && s.lastRecallCount <= 1 && s.text.length >= 80) return true
     // 没有可见工作内容就不扫；工具参数不是“工作分析”，拿它检索只会产生噪声。
@@ -393,10 +397,15 @@ export class FanSearchState {
     s.lastRecallCount = null
   }
 
-  queryFor(sessionId, args = null) {
+  userIntentFor(sessionId) {
+    return this._state(sessionId).userText
+  }
+
+  queryFor(sessionId, title = '', { includeUserIntent = true } = {}) {
     const s = this._state(sessionId)
-    const argText = args && typeof args === 'object' ? JSON.stringify(args) : String(args || '')
-    return [s.text, s.userText, argText].filter(Boolean).join('\n').slice(0, 1200)
+    const action = typeof title === 'string' ? title.slice(0, 160) : ''
+    s.lastTitle = action
+    return [includeUserIntent ? s.userText.slice(0, 800) : '', action, s.text].filter(Boolean).join('\n').slice(0, 1200)
   }
 }
 
@@ -532,16 +541,20 @@ export async function searchAssociative(memories, queryText, {
   maxSnippetChars = 240,
   signal,
   fallback = true,
+  userIntent = '',
 } = {}) {
   signal?.throwIfAborted()
   const q = buildQuery(queryText)
   const usable = usableAssociativeMemories(memories, exclude)
+  const intent = userIntent.trim() ? buildQuery(userIntent) : null
+  const intentScores = new Map()
   const indexed = typeof embedder?.corpusVectors === 'function' && typeof embedder?.embedQuery === 'function'
   let useEmbedding = mode === 'embedding' && (indexed || typeof embedder?.embed === 'function')
   let qv = null
   let embMap = null
   let embeddingError = null
   const sentenceLists = usable.map((m) => splitSentences(m.summary))
+  let vectorCoverage = null
   if (useEmbedding) {
     try {
       const corpus = new Set(sentenceLists.flat())
@@ -557,6 +570,9 @@ export async function searchAssociative(memories, queryText, {
       }
       signal?.throwIfAborted()
       if (!qv) throw new Error('embedding query unavailable')
+      const covered = [...corpus].filter(text => embMap.get(text)?.length === qv.length).length
+      vectorCoverage = { covered, total: corpus.size }
+      if (!covered) throw new Error('embedding corpus incompatible')
     } catch (e) {
       signal?.throwIfAborted()
       if (!fallback) throw e
@@ -577,9 +593,15 @@ export async function searchAssociative(memories, queryText, {
       if (useEmbedding) {
         sentences = sentenceLists[mi]
         const threshold = Number(sentenceThreshold ?? 0.35)
+        let mechanicalHits = null
         for (let i = 0; i < sentences.length; i++) {
           const v = embMap.get(sentences[i])
-          if (!v) continue
+          if (!v || v.length !== qv.length) {
+            mechanicalHits ??= new Map(sentenceHitsMechanical(m, q, { sentenceMinRaw }).hits.map(hit => [hit.index, hit]))
+            const hit = mechanicalHits.get(i)
+            if (hit) hits.push({ ...hit, score: hit.score / (1 + hit.score) })
+            continue
+          }
           const sim = vectorCos(qv, v)
           if (sim >= threshold) hits.push({ index: i, sentence: sentences[i], score: sim, raw: sim })
         }
@@ -589,14 +611,27 @@ export async function searchAssociative(memories, queryText, {
     } catch {
       ({ sentences, hits } = sentenceHitsMechanical(m, q, { sentenceMinRaw }))
     }
+    const intentHits = intent ? sentenceHitsMechanical(m, intent, { sentenceMinRaw }) : null
+    if (intentHits?.hits.length) {
+      intentScores.set(m.id, candidateOf(m, intentHits.sentences, intentHits.hits).score)
+      sentences = intentHits.sentences
+      const existing = new Set(hits.map(hit => hit.index))
+      for (const hit of intentHits.hits) {
+        if (!existing.has(hit.index)) hits.push(useEmbedding ? { ...hit, score: hit.score / (1 + hit.score) } : hit)
+      }
+    }
     if (hits.length) {
       const c = candidateOf(m, sentences, hits)
-      if (c) { c.fragment = fragmentFromHits(hits, maxSnippetChars); candidates.push(c) }
+      if (c) {
+        c.fragment = fragmentFromHits(intentHits?.hits.length ? intentHits.hits : hits, maxSnippetChars)
+        candidates.push(c)
+      }
     } else if (autoOf(m)) {
       autoNonCandidates.push(sideItem(m))
     }
   }
-  candidates.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+  candidates.sort((a, b) => (intentScores.get(b.id) ?? 0) - (intentScores.get(a.id) ?? 0) ||
+    b.score - a.score || a.id.localeCompare(b.id))
   const relevant = candidates.slice(0, Math.max(0, Number(relevantTop) || 0)).map((x) => ({ ...x, kind: 'relevant' }))
   const relevantIds = new Set(relevant.map((x) => x.id))
   const side = []
@@ -620,6 +655,7 @@ export async function searchAssociative(memories, queryText, {
     sideShortfall: Math.max(0, sideCount - side.length),
     mode: useEmbedding ? 'embedding' : 'mechanical',
     embeddingError,
+    vectorCoverage,
   }
 }
 

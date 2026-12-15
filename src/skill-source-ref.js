@@ -14,11 +14,10 @@
  *   · 工具执行入参：`ToolExecutionInput = { callId, name, arguments, agent, signal }`
  *     （`@deepseek-ai/dsh-agent-loop` lib 源码 `executeToolCalls`：`planned = toolCalls.map(block => ({block, exec:{callId,name,arguments,agent,signal}}))`），
  *     而 `agent.session` 就是 Session 实例 → 所以 `execute(args, exec)` 里能拿到会话日志。
- *   · `Session.eventAt(seq)` 返回 `this.log[seq]`（`dsh-session/lib/index.js:1363`，宿主标注 @deprecated 但仍在用），
- *     `Session.seq` = 日志长度（同文件 1401），`deriveEventMessage(event)`（同文件 1576）→
- *     原文提取复用 compaction-snapshot 里已核对过的那条路（`derivedMessage` / `nodeText`）。
+ *   · 用异步 `Session.readEvents(seq, seq + 1)` 按序号读取单个事件。
+ *     `Session.seq` 是日志末尾的排他序号；原文经 `deriveEventMessage` 和 `nodeText` 提取。
  */
-import { derivedMessage, nodeText } from './compaction-snapshot.js'
+import { nodeText } from './session-event.js'
 
 /**
  * 来源标识的**书写格式**（单一真相源）。
@@ -93,14 +92,15 @@ export function parseSourceRef(text) {
  *   `exists === false` 表示**拿到了日志却查不到这个 seq** —— 那是"来源不存在"，
  *   调用方据此拒绝；`exists === null` 表示本机根本没有日志可比对 → 只能降级标注。
  */
-export function resolveSourceRef(ref, { session = null } = {}) {
+export async function resolveSourceRef(ref, { session = null } = {}) {
   const base = { verified: false, exists: null, note: '', text: null, type: null }
   if (!ref?.ok) return { ...base, note: '来源格式不合法，未核实' }
-  if (!session || typeof session.eventAt !== 'function') {
+  if (!session || typeof session.readEvents !== 'function') {
     return { ...base, note: '本机取不到该会话的日志 → 来源未核实（按提议者自述对待，不要假设它已被核对）' }
   }
   const sid = session.id ?? null
-  if (sid && ref.session !== sid) {
+  if (typeof sid !== 'string' || !sid.trim()) return { ...base, note: '缺少会话身份，来源未核实' }
+  if (ref.session !== sid) {
     return {
       ...base,
       note: `来源声称的会话（${ref.session}）不是当前会话（${sid}）→ 本机无法核实该 seq 的原文`,
@@ -110,8 +110,15 @@ export function resolveSourceRef(ref, { session = null } = {}) {
   if (end !== null && ref.seq >= end) {
     return { ...base, exists: false, note: `会话日志里没有 seq=${ref.seq}（日志共 ${end} 个事件，序号只到 ${end - 1}）` }
   }
-  const { ev, msg } = derivedMessage(session, ref.seq)
+  let ev
+  try {
+    [ev] = await session.readEvents(ref.seq, ref.seq + 1)
+  } catch {
+    return { ...base, note: '读取会话日志失败，来源未核实' }
+  }
   if (!ev) return { ...base, exists: false, note: `会话日志在 seq=${ref.seq} 处没有事件` }
+  let msg = null
+  try { msg = session.deriveEventMessage?.(ev) ?? null } catch { /* Use the raw event. */ }
   const text = nodeText(ev, msg) || ''
   return {
     verified: true,

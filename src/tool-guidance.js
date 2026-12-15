@@ -72,14 +72,16 @@ export function nearestToolName(wanted, knownNames) {
 /** 从工具结果里判断「工具名未找到」，并取回模型请求的名字。 */
 export function detectUnknownTool(result, requestedName) {
   const err = result?.error
-  if (err && (err.code === 'UNKNOWN_TOOL' || err.name === 'ToolNotFoundError')) {
+  if (result?.isError === false || /^run_code$/i.test(requestedName ?? '')) return null
+  if (err && (err.code === 'UNKNOWN_TOOL' || (!err.code && err.name === 'ToolNotFoundError'))) {
     return { requested: requestedName ?? null }
   }
+  if (err?.code) return null
   const parts = Array.isArray(result?.content) ? result.content : []
   for (const p of parts) {
     const t = typeof p === 'string' ? p : p && typeof p.text === 'string' ? p.text : ''
     const m = /unknown tool\s+"([^"]+)"/i.exec(t)
-    if (m) return { requested: m[1] }
+    if (m && (!requestedName || m[1] === requestedName)) return { requested: m[1] }
   }
   return null
 }
@@ -138,7 +140,7 @@ export function makeUnknownToolGuide({ knownNames, onWarn = () => {} }) {
     try {
       if (decision.kind !== 'accept' || Object.hasOwn(decision, 'value')) return decision
       const content = decision.content ?? result?.content
-      const probe = { error: result?.error, content }
+      const probe = { error: result?.error, isError: result?.isError, content }
       const text = buildUnknownToolGuidance(probe, exec?.name, knownNames)
       if (!text) return decision
       // 只追加 content，绝不改 value（failed result 的 value 不允许替换）

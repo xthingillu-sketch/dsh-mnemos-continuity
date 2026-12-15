@@ -1,0 +1,29 @@
+{
+  "name": "bili_hot_and_keywords",
+  "revision": 1,
+  "source": "bili",
+  "purpose": "B站双榜｜无需关键词，同时获取热门视频榜和搜索热词榜。",
+  "alternative": "只看视频榜用 bili.hot；只看热词用 bili.search_hot。",
+  "tags": [
+    "热门",
+    "热词",
+    "热榜",
+    "热搜",
+    "双榜"
+  ],
+  "inputs": [
+    "max"
+  ],
+  "steps": [
+    [
+      "videos",
+      "hot",
+      "热门视频榜"
+    ],
+    [
+      "keywords",
+      "search_hot",
+      "搜索热词榜"
+    ]
+  ]
+}

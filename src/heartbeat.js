@@ -3,15 +3,30 @@
  * 预留接口：register(name, description, run) 让未来功能可扩展
  * （路径 B 理解 diff、skill 更新、归档到期任务等）。
  */
+export function makeHeartbeatReporter(write) {
+  const failing = new Set()
+  function report(name, failed) {
+    if (failed === failing.has(name)) return
+    write({ task: name, code: failed ? 'MAINTENANCE_FAILED' : 'MAINTENANCE_RECOVERED' })
+    if (failed) failing.add(name)
+    else failing.delete(name)
+  }
+  return (result) => {
+    if (!result || result.skipped) return
+    report('refresh', result.refresh?.ok === false)
+    for (const item of result.results || []) report(item.name, item.ok === false)
+  }
+}
+
 export function createHeartbeat() {
   const tasks = new Map()
   let running = false
   return {
-    register(name, description, run) {
-      tasks.set(name, { name, description, run })
+    register(name, description, run, enabled = () => true) {
+      tasks.set(name, { name, description, run, enabled })
     },
     list() {
-      return [...tasks.values()].map(({ name, description }) => ({ name, description }))
+      return [...tasks.values()].filter(task => task.enabled()).map(({ name, description }) => ({ name, description }))
     },
     async run(store) {
       // ★ 单飞：定时器与手动 mnemos_heartbeat 可以同时触发同一条 run；
@@ -39,6 +54,7 @@ export function createHeartbeat() {
         }
         const results = []
         for (const [name, task] of tasks) {
+          if (!task.enabled()) continue
           try {
             const result = await task.run(store)
             results.push({ name, ok: true, result })

@@ -1,3 +1,4 @@
+import {diagnose} from './service-pipeline.js'
 /**
  * 工具返回值的**纯构造函数**（F-15 的一半：把"实际返回什么"变成可单测的东西）。
  *
@@ -11,6 +12,30 @@
  *
  * 纪律：本文件**不 import 任何宿主依赖**，也不做 I/O。
  */
+
+// These are instructions for the next decision, never a grant. Do not infer consent from discovery.
+const stopCodes=new Set(['PERMISSION_DENIED','APPROVAL_DENIED','OPERATION_DENIED','WRITE_DISABLED','DISABLED','ACCOUNT_MISMATCH','ACCOUNT_REVOKED','ACCOUNT_EXPIRED','ACCOUNT_UNAVAILABLE','IDENTITY_UNVERIFIED','INVALID_POLICY','AUTH_REJECTED','NO_SESSION','SESSION_CHANGED','CANCELED'])
+function feedback(out,{approvalAvailable=false,requested=false}={}){
+  if(out.ok)return out
+  const stop=message=>({...out,nextAction:'stop',canRequestOnce:false,reason:[out.reason,message].filter(Boolean).join('。')})
+  if(out.code==='APPROVAL_REQUIRED'){
+    if(out.failedStep||out.steps)return stop('先核对失败步骤，不重放组合')
+    if(requested||!approvalAvailable)return {...out,nextAction:'stop',canRequestOnce:false,reason:'需要授权，但本次已申请或没有可用的审批入口。停止，不自动重试'}
+    return {...out,nextAction:'request_once',canRequestOnce:true,reason:'仅在用户已委托该操作时，可用相同目标与参数加 requestOnce:true 申请一次；申请不等于批准'}
+  }
+  if(out.code==='WRITE_UNCONFIRMED')return {...out,nextAction:'verify_result',canRequestOnce:false,reason:'写入结果未确认，先到原平台核对，勿重发'}
+  if(stopCodes.has(out.code))return stop('停止，不重试、不绕行；requestOnce 不能替代授权')
+  if(out.code==='ACCOUNT_REQUIRED')return {...out,nextAction:'select_account',canRequestOnce:false,reason:'先用 accounts 核对可用账号，明确目标后带 account 查询；不要自行换号'}
+  return out
+}
+export function serviceResult(value,context) {
+  value=diagnose(value)
+  const out = { ok: value.ok === true }
+  for (const key of ['code','service','tool','reason','nextAction','steps','failedStep','outcome','checkpoint','statsWarning','originService','originTool','version','source','items','nextOffset','result','identity']) {
+    if (Object.hasOwn(value, key)) out[key] = value[key]
+  }
+  return feedback(out,context)
+}
 
 /** 把一条记忆记录投影成回执用的紧凑形状（index.js 里原来叫 summarize）。 */
 export function summarize(rec) {
@@ -220,6 +245,14 @@ export function taskGateResult(r) {
 }
 
 /** mnemos_task_update：把回执填进图后的回执。 */
+export function taskHandoffResult(value) {
+  const out = { ok: value?.ok === true }
+  for (const key of ['reason', 'taskId', 'assign', 'handoffId', 'childGraphId']) {
+    if (typeof value?.[key] === 'string') out[key] = value[key]
+  }
+  return out
+}
+
 export function taskUpdateResult(r) {
   const v = r && typeof r === 'object' ? r : {}
   const out = { ok: v.ok === true }

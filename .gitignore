@@ -20,3 +20,7 @@ _sync-work/
 *.rar
 Thumbs.db
 desktop.ini
+*.local.*
+*.local/
+fixture-*/
+__pycache__/

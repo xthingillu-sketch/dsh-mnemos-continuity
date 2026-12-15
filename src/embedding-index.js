@@ -111,9 +111,10 @@ export function createEmbeddingIndex({ cacheFile, url, model, request, onError =
       const vectors = new Map()
       for (const text of texts) {
         const vector = entries.get(keyOf(model, text))
-        if (!vector) throw new Error('embedding index warming')
+        if (!vector) continue
         vectors.set(text, vector)
       }
+      if (!vectors.size) throw new Error('embedding index warming')
       return vectors
     },
     async embedQuery(text, { signal } = {}) {

@@ -1,0 +1,39 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { readFileSync, readdirSync } from 'node:fs'
+import { test } from 'node:test'
+
+test('npm distribution contains runtime sources and installation scripts only in code directories', () => {
+  const manifest = JSON.parse(readFileSync('package.json', 'utf8'))
+  const [pack] = JSON.parse(execFileSync(process.execPath, [process.env.npm_execpath, 'pack', '--dry-run', '--ignore-scripts', '--json'], { encoding: 'utf8' }))
+  const files = new Set(pack.files.map(f => f.path))
+  for (const removed of ['src/compaction-snapshot.js','src/snapshot-registration.js']) assert.ok(!files.has(removed),`retired module shipped: ${removed}`)
+  assert.ok(files.has('src/session-event.js'))
+  const scripts = ['constitution-path', 'default-constitution', 'init-constitution', 'update-constitution'].map(n => `scripts/${n}.mjs`)
+  const sources = readdirSync('src').filter(n => n.endsWith('.js')).map(n => `src/${n}`)
+  const required = ['package.json', manifest.main.slice(2), manifest.dsh.bundle.patch.slice(2), 'INSTALL.md', 'VERSION.md', ...scripts, ...sources,'docs/gateway-bilibili.md','docs/gateway-douyin.md','docs/gateway-github.md','docs/service-gateway.md']
+  assert.deepEqual([...files].filter(x=>/^(capabilities|test)\/|[.]local[./]|(^|\/)\.env/.test(x)),[])
+  assert.deepEqual([...files].filter(x=>x.startsWith('examples/')).sort(),["examples/gateway/README.md","examples/gateway/SOURCES.md","examples/gateway/bili-identity.mjs","examples/gateway/bili_author_and_posts.json.example","examples/gateway/bili_hot_and_keywords.json.example","examples/gateway/bili_video_and_comments.json.example","examples/gateway/check-platforms.mjs","examples/gateway/douyin-native.py","examples/gateway/douyin-tools.json.example","examples/gateway/douyin-write.py","examples/gateway/generate.mjs","examples/gateway/modules.json.example","examples/gateway/offline.mjs","examples/gateway/platforms.mjs","examples/gateway/text-cli.mjs"])
+  for (const name of required) assert.ok(files.has(name), `missing: ${name}`)
+  const extra = [...files].filter(name => ((name.startsWith('src/') || name.startsWith('scripts/')) && !required.includes(name)) || /[.](bak|tmp|log|zstd)([-.]|$)/i.test(name))
+  assert.deepEqual(extra, [])
+  assert.ok(!files.has('toolset-preview.local.json'))
+  assert.ok(!files.has('modules.local.json'))
+  assert.ok(![...files].some(f=>f.startsWith('capabilities.local/')))
+  assert.ok(!files.has('toolsets.local.json'))
+  assert.ok(!files.has('accounts.local.json'), 'local policy must not ship')
+  assert.ok(!files.has('bilibili.local.json'), 'machine binding must stay local')
+  assert.ok(files.has('client.js'))
+  assert.equal(pack.version, manifest.version)
+})
+
+test('candidate metadata matches the target host and public guides', () => {
+  const manifest = JSON.parse(readFileSync('package.json', 'utf8'))
+  // A minimum, never an exact host pin: future releases need no manifest edit.
+  assert.equal(manifest.engines.dsh, '>=0.3.0-rc.1')
+  for (const guide of ['README.md', 'README.en.md', 'VERSION.md', 'INSTALL.md']) {
+    const text = readFileSync(guide, 'utf8')
+    assert.ok(text.split(String.fromCharCode(10))[0].includes(`v${manifest.version}`), guide)
+    assert.ok(text.includes(manifest.engines.dsh), guide)
+  }
+})

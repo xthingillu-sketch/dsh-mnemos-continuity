@@ -16,7 +16,7 @@
  * 刻意克制：有阈值、有冷却、每会话独立，且提示只有三行 —— 它不该变成噪声。
  */
 import { plain } from './plain-text.js'
-import { isToolFailure } from './compaction-snapshot.js'
+import { isToolFailure } from './session-event.js'
 import { formatSourceRef } from './skill-source-ref.js'
 
 /** 连续失败多少次算卡住。 */
@@ -89,19 +89,18 @@ export function buildSkillProposalHint({ reason, sessionId = null, seq = null } 
 /**
  * 回扫会话日志，取**最后一个失败的工具结果事件**的 seq（取不到就 null，不猜）。
  *
- * 接口核实：`Session.eventAt(seq)` / `Session.seq` 都在 Session 实例上
- * （`dsh-session/lib/index.js:1363` / `1401`，见 skill-source-ref.js 文件头）；
- * `isToolFailure` 判失败用的是已核对过的 `tool/result` 形状。
+ * 用宿主异步接口读取近期事件。
  */
-export function findLastFailureSeq(session, { maxScan = FAILURE_LOOKBACK_EVENTS } = {}) {
+export async function findLastFailureSeq(session, { maxScan = FAILURE_LOOKBACK_EVENTS } = {}) {
   try {
-    const end = Number(session?.seq)
-    if (!Number.isFinite(end) || typeof session?.eventAt !== 'function') return null
+    const end = session?.seq
+    if (!Number.isInteger(end) || end <= 0 || !Number.isInteger(maxScan) || maxScan <= 0 || typeof session?.readEvents !== 'function') return null
     const from = Math.max(0, end - maxScan)
-    for (let seq = end - 1; seq >= from; seq--) {
-      const ev = session.eventAt(seq)
-      if (ev?.type !== 'tool/result') continue
-      if (isToolFailure(ev)) return seq
+    const events = await session.readEvents(from, end)
+    if (!Array.isArray(events) || events.length !== end - from) return null
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i]
+      if (ev?.type === 'tool/result' && isToolFailure(ev)) return from + i
     }
   } catch {
     /* 取不到就不带具体 seq：提示照发，只是要求模型自己写来源 */
@@ -227,7 +226,7 @@ export function makeStuckDetector({ onWarn = () => {} } = {}) {
           : buildSkillProposalHint({
               reason: d.reason,
               sessionId,
-              seq: findLastFailureSeq(exec?.agent?.session),
+              seq: await findLastFailureSeq(exec?.agent?.session),
             })
         const content = decision.content ?? result?.content
         return {
@@ -242,4 +241,3 @@ export function makeStuckDetector({ onWarn = () => {} } = {}) {
     },
   }
 }
-

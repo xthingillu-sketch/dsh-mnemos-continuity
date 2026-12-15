@@ -1,0 +1,29 @@
+{
+  "name": "bili_video_and_comments",
+  "revision": 1,
+  "source": "bili",
+  "purpose": "B站视频与评论｜给一个 BV 或 av 号，返回视频详情、统计和评论。",
+  "alternative": "只看播放量用 bili.video_info；只读评论用 bili.video_comments。",
+  "tags": [
+    "视频",
+    "详情",
+    "评论",
+    "视频反馈"
+  ],
+  "inputs": [
+    "videoId",
+    "max"
+  ],
+  "steps": [
+    [
+      "video",
+      "video_info",
+      "视频详情与统计"
+    ],
+    [
+      "comments",
+      "video_comments",
+      "评论列表"
+    ]
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "name": "bili_author_and_posts",
+  "revision": 1,
+  "source": "bili",
+  "purpose": "B站作者与投稿｜给一个 UP 主 UID，返回公开资料和投稿视频列表。",
+  "alternative": "只查资料用 bili.user_info；只列投稿用 bili.user_videos。",
+  "tags": [
+    "作者",
+    "UP主",
+    "UP 主",
+    "投稿",
+    "作者概览"
+  ],
+  "inputs": [
+    "uid",
+    "max"
+  ],
+  "steps": [
+    [
+      "profile",
+      "user_info",
+      "作者公开资料"
+    ],
+    [
+      "posts",
+      "user_videos",
+      "投稿视频列表"
+    ]
+  ]
+}

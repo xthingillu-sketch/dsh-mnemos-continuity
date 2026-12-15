@@ -1,0 +1,39 @@
+[
+  {
+    "id": "bili",
+    "description": "B 站 · 视频与作者",
+    "routes": {
+      "user_favorites": "bilibili:bilibili_user_favorites",
+      "user_followings": "bilibili:bilibili_user_followings",
+      "user_followers": "bilibili:bilibili_user_followers",
+      "search": "bilibili:bilibili_search",
+      "hot": "bilibili:bilibili_hot",
+      "search_hot": "bilibili:bilibili_search_hot",
+      "video_info": "bilibili:bilibili_video_info",
+      "video_comments": "bilibili:bilibili_video_comments",
+      "video_subtitle": "bilibili:bilibili_video_subtitle",
+      "video_danmaku": "bilibili:bilibili_video_danmaku",
+      "user_videos": "bilibili:bilibili_user_videos",
+      "user_info": "bili-author:bilibili_user_info",
+      "user_dynamics": "bilibili:bilibili_user_dynamics",
+      "user_articles": "bilibili:bilibili_user_articles",
+      "article_info": "bilibili:bilibili_article_info",
+      "live_info": "bilibili:bilibili_live_info"
+    }
+  },
+  {
+    "id": "douyin",
+    "description": "抖音 · 热点、作品与评论",
+    "routes": {
+      "hot": "douyin-native:douyin_hot",
+      "hot_videos": "douyin-native:douyin_hot_videos",
+      "search": "douyin-native:douyin_search",
+      "feed": "douyin-native:douyin_feed",
+      "video": "douyin-native:douyin_video",
+      "comments": "douyin-native:douyin_comments",
+      "check_reply": "douyin-native:douyin_check_reply",
+      "my_posts": "douyin-native:douyin_my_posts",
+      "whoami": "douyin-native:douyin_whoami"
+    }
+  }
+]
