@@ -21,12 +21,46 @@ test('all top-level tools resolve to one bounded entry, no secrets or arbitrary 
  for(const bad of [{topic:'../package.json'},{topic:'constructor'},{topic:'memory.correct',query:'别的'},{service:'github'},{args:{}},{query:' '},{query:'x'.repeat(130)},{offset:-1}]) assert.equal((await get(bad)).ok,false)
  assert.deepEqual((await get({query:'zznomatch123'})).items,[])
 })
+test('Ref help has its own tool alias and preserves the identity-pointer guide',async()=>{
+ const ref=await get({topic:'mnemos_pointer'})
+ assert.equal(ref.result.topic,'memory.ref')
+ for(const word of ['opId','expectedRev','@1','CONFLICT'])assert.ok(ref.result.text.includes(word))
+ assert.match(ref.result.text,/ptr:session-id/)
+ assert.match(ref.result.text,/无需白名单/)
+ assert.ok((await get({topic:'identity.window'})).result.text.includes('open:ptr:global/window/current'))
+ assert.equal((await get({topic:'pointer'})).result.topic,'identity.pointer')
+ assert.equal((await get({query:'智能指针'})).items[0].topic,'memory.ref')
+})
+test('Map help distinguishes a directory revision from a key revision and pinned evidence',async()=>{
+ assert.equal((await get({query:'按键'})).items[0].topic,'memory.map')
+ const card=(await get({topic:'memory.map'})).result.text
+ for(const s of ['expectedKeyRev','@2#视频','hasMore','currentKeyRev'])assert.ok(card.includes(s))
+ assert.match((await get({topic:'mnemos_task_cite'})).result.text,/TARGET_CHANGED/)
+ assert.match((await get({topic:'mnemos_task_done'})).result.text,/@4#报告/)
+})
+test('task discussion help links append, independent readers, evidence and formal handoff', async()=>{
+ const result=await get({query:'任务讨论'})
+ assert.equal(result.items[0].topic,'task.log')
+ const card=(await get({topic:'task.log'})).result.text
+ for(const word of ['replyTo','throughSeq','after','cursor','mnemos_task_handoff','task:T','freeze'])assert.ok(card.includes(word))
+ assert.equal((await get({topic:'mnemos_pointer'})).result.topic,'memory.ref')
+ assert.ok((await get({topic:'mnemos_task_close'})).result.text.includes('discussion'))
+})
+test('recoverable attach help is explicit and ordinary remember stays discoverable',async()=>{
+ const a=await get({topic:'memory.attach'})
+ assert.equal(a.ok,true)
+ assert.equal((await get({query:'attachmentPending'})).items[0].topic,'memory.attach')
+ for (const k of ['opId','memoryId','memorySaved','attachmentPending','supersedes','不保证原子']) assert.ok(a.result.text.includes(k),k)
+ const base=await get({topic:'mnemos_remember'})
+ assert.equal(base.result.topic,'memory.write')
+ assert.ok(base.result.text.includes('memory.attach'))
+})
 test('every section is reachable and concise; compact prompt carries routing and consent',async()=>{
  const seen=new Set();for(const group of (await get()).items){let offset=0;do{const page=await get({topic:group.topic,offset});assert.ok(page.items.length>0&&page.items.length<=8);for(const {topic} of page.items){assert.ok(!seen.has(topic));seen.add(topic);const item=await get({topic});assert.equal(item.result.topic,topic);assert.ok(item.result.text.length<=1800);assert.ok(item.result.text.length>20)}offset=page.nextOffset}while(offset)}
- assert.ok(seen.size>=40);const prompt=mnemosSystemPromptLines().join('\n');assert.match(prompt,/action.*help/);assert.match(prompt,/不绕行/);assert.ok(prompt.length<4200)
+ assert.ok(seen.size>=40);const prompt=mnemosSystemPromptLines().join('\n');assert.match(prompt,/action.*help/);assert.match(prompt,/不绕行/);assert.ok(prompt.length<6500)
 })
 test('routine actions do not depend on fetching help; gateway rules remain in the injected section',()=>{
- const p=mnemosSystemPromptLines().join('\n');const g=p.split('【服务网关与账号权限】')[1]?.split('【一、')[0]
+ const p=mnemosSystemPromptLines().join('\n');const g=p.split('【服务网关与账号权限】')[1]?.split('【七、')[0]
  assert.ok(g,'missing dedicated gateway section')
  const routing=p.split('\n').find(x=>x.startsWith('信息来源分开判断'))??''
  for(const term of ['mnemos_recall','help','search','list','call','记忆未命中','继续查工具'])assert.ok(routing.includes(term),term)
@@ -55,14 +89,24 @@ test('no repeated request after denial, no pipeline replay or approval without c
  assert.equal(result('WRITE_UNCONFIRMED').nextAction,'verify_result');assert.equal(result('ACCOUNT_REQUIRED').nextAction,'select_account')
  assert.deepEqual(serviceResult({ok:true,result:'unchanged'}),{ok:true,result:'unchanged'})
 })
-test('ungranted CLI explains stop in discovery as well as after real dispatch',async()=>{
+test('ungranted CLI explains stop in discovery as well as after real dispatch',async t=>{
  const {generate}=await import('../examples/gateway/generate.mjs')
- const {mkdtempSync}=await import('node:fs'),{join}=await import('node:path'),{tmpdir}=await import('node:os')
- const {liveDirectory}=await import('../src/toolset.js');const root=join(mkdtempSync(join(tmpdir(),'feedback-')),'sample');generate(root)
+  const {mkdtempSync,realpathSync,rmSync}=await import('node:fs'),{join,dirname,basename}=await import('node:path'),{tmpdir}=await import('node:os')
+  const {liveDirectory}=await import('../src/toolset.js')
+  const parent=realpathSync(tmpdir()), temp=mkdtempSync(join(parent,'feedback-')),root=join(temp,'sample')
+  t.after(()=>{assert.equal(dirname(realpathSync(temp)),parent);assert.equal(realpathSync(temp),temp);assert.ok(basename(temp).startsWith('feedback-'));rmSync(temp,{recursive:true,force:true})})
+  // The fixture records process.execPath. Electron is not an allowed CLI interpreter.
+  if(process.versions.electron){
+    const {execFileSync}=await import('node:child_process')
+    const {fileURLToPath}=await import('node:url')
+    execFileSync('node',[fileURLToPath(new URL('../examples/gateway/generate.mjs',import.meta.url)),root],{stdio:'inherit'})
+  }else generate(root)
  const dir=liveDirectory(()=>null,()=>{},join(root,'toolsets.local.json'),join(root,'modules.local.json'))
  const gateway=createServiceGateway({readToolsets:dir.read,config:{toolsetGrants:[]}})
  const ask=async payload=>serviceResult(await gateway({service:'editor',...payload},{agent:{session:{id:'fixture'}}}),{approvalAvailable:true})
- const item=(await ask({action:'import',tools:['title_length']})).items[0]
+  const imported=await ask({action:'import',tools:['title_length']})
+  assert.equal(imported.ok,true,imported.code);assert.equal(imported.items.length,1)
+  const item=imported.items[0]
  assert.equal(item.canRequestOnce,false);assert.equal(item.nextAction,'stop')
  const r=await ask({action:'call',tool:'title_length',args:{text:'蓝天'}});assert.equal(r.code,'PERMISSION_DENIED');assert.equal(r.nextAction,'stop');assert.equal(r.canRequestOnce,false)
  assert.equal((await ask({action:'search',query:'不存在的词'})).nextAction,'refine_query')

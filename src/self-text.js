@@ -70,10 +70,7 @@ function budgetNote(auto) {
  *
  * 宪法段：已初始化 → 注入正文；未初始化 → 注入**可见警告**（绝不静默变空）。
  * 自传体段：分两层输出（自我画像 / 行为约束），为空则不注入。
- * ★ F-12：被预算截断时，末尾**多一行**说清"另有 N 条没进来"，
- *   并指路 mnemos_recall —— 口径由持有者定死：既要让它知道有内容未注入，
- *   又要提醒它按需召回（不许凭印象认为没记过）。N 是**实数**（来自 store），不是"可能还有"。
- * ★ 2026-11-16：截断还要分层说明——是哪一层满了、该调哪个配置项。
+ * 未选条目总数只供统计，避免无关写入触发整段重发。身份分层预算告警仍保留。
  *
  * @param {{read:()=>string|null, dataFile?:string}} constitution ConstitutionStore 或同形对象
  * @param {{autobiographyCompact?:(o:{budget:number})=>{entries:{label:string,summary:string}[],
@@ -106,14 +103,6 @@ export function buildSelfText(constitution, store, budget, identityBudgets = {})
       parts.push('【自传体 · 自我画像】\n' + portrait.map((e) => e.summary).join('\n'))
     }
     const lines = others.map((e) => `[${e.kind === 'rule' ? '约束' : e.label}] ${e.summary}`)
-    // 实数（store 如实统计；缺省视为 0 —— 同形 stub 也不该凭空吓人）
-    const n = Number(auto.unselected) || 0
-    if (n > 0) {
-      lines.push(
-        `【自传体 · 尚未注入】另有 ${n} 条自传体（含决策/经验/事件/其他）未进本段：` +
-          `需要时用 mnemos_recall 检索（不要凭印象认为没记过）。`
-      )
-    }
     const notes = budgetNote(auto)
     if (notes.length) {
       lines.push('【自传体 · 预算】' + notes.join('；'))

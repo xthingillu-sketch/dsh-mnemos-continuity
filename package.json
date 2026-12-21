@@ -1,6 +1,6 @@
 {
   "name": "dsh-mnemos-continuity",
-  "version": "1.8.0",
+  "version": "1.8.3",
   "description": "Mnemos for DeepSeek Harness: local memory, task continuity and an opt-in gateway for external tools, accounts and repository permissions.",
   "type": "module",
   "main": "./src/index.js",
@@ -16,6 +16,7 @@
     "scripts/default-constitution.mjs",
     "scripts/init-constitution.mjs",
     "scripts/update-constitution.mjs",
+    "scripts/memory-integrity-check.mjs",
     "docs/*.md",
     "examples/gateway/README.md",
     "examples/gateway/SOURCES.md",
@@ -43,7 +44,12 @@
   "scripts": {
     "test:pack": "node --test test/package-contents.test.js",
     "prepack": "npm run test:pack",
-    "test": "node examples/gateway/offline.mjs && node examples/gateway/check-platforms.mjs && node test/no-compaction-cards.mjs && node test/store.test.js && node test/fansearch-delivery.test.js && node test/embedding-index.test.js && node --test test/help.test.js test/gateway-empty.test.js test/mapped-tools.test.js test/toolset.test.js test/account-directory.test.js test/permission-intersection.test.js test/settings-live.test.js test/social-write.test.js test/github.test.js test/operation-policy.test.js test/npm-identity.test.js test/credential-policy.test.js test/shared-credentials.test.js test/service-controls.test.js test/service-gateway.test.js test/recipe-library.test.js test/service-search.test.js test/service-accounts.test.js test/service-identity.test.js test/account-profiles.test.js test/bili-profile.test.js test/bili-native.test.js test/service-bilibili.test.js test/stream-guard.test.js test/freeze-fansearch-replay.test.js test/inject-gate.test.js test/validation.test.js test/task-handoff.test.js test/curation-deadline.test.js test/isolated-stream.test.js test/curation-material.test.js test/curation-trigger.test.js"
+    "test:refs": "node --test test/pointer-ref.test.js test/pointer-store.test.js test/pointer-host.test.js test/pointer-compat.test.js test/pointer-races.test.js test/pointer-integrity.test.js",
+    "test:maps": "node --test test/map-store.test.js test/map-host.test.js test/map-evidence.test.js test/map-integrity.test.js test/map-races.test.js test/map-flow.test.js test/map-upgrade.test.js test/map-model.test.js",
+    "test:logs": "node --test test/log-store.test.js test/log-lifecycle.test.js test/log-host.test.js test/log-races.test.js test/log-flow.test.js test/log-permissions.test.js test/log-compat.test.js test/log-fence.test.js",
+    "test:attach": "node --test test/attach-adapters.test.js test/attach-compat.test.js test/attach-crash.test.js test/attach-host.test.js test/attach-journal.test.js test/attach-permissions.test.js test/attach-races.test.js test/attach-target.test.js",
+    "test:scope": "node --test test/scope-flow.test.js",
+    "test": "npm run test:refs && npm run test:maps && npm run test:logs && npm run test:attach && npm run test:scope && node examples/gateway/offline.mjs && node examples/gateway/check-platforms.mjs && node test/no-compaction-cards.mjs && node test/store.test.js && node test/fansearch-delivery.test.js && node test/embedding-index.test.js && node --test test/live-identity-budget.test.js test/help.test.js test/gateway-empty.test.js test/mapped-tools.test.js test/toolset.test.js test/account-directory.test.js test/permission-intersection.test.js test/settings-live.test.js test/social-write.test.js test/github.test.js test/operation-policy.test.js test/npm-identity.test.js test/credential-policy.test.js test/shared-credentials.test.js test/service-controls.test.js test/service-gateway.test.js test/recipe-library.test.js test/service-search.test.js test/service-accounts.test.js test/service-identity.test.js test/account-profiles.test.js test/bili-profile.test.js test/bili-native.test.js test/service-bilibili.test.js test/stream-guard.test.js test/freeze-fansearch-replay.test.js test/inject-gate.test.js test/validation.test.js test/task-handoff.test.js test/curation-deadline.test.js test/isolated-stream.test.js test/curation-material.test.js test/curation-trigger.test.js test/teaching-receipts.test.js test/teaching.test.js"
   },
   "dsh": {
     "client": {

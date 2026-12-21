@@ -1,4 +1,8 @@
-# 安装与配置 Mnemos（v1.8.0）
+# 安装与配置 Mnemos（v1.8.3）
+
+首次安装从第 0 节开始。已经装过的用户请**先看第 3 节，再执行安装命令**。从 1.8.0 升级的差异见[发行说明](RELEASE.md)。
+
+> **使用同一记忆库，就是共享全局地址的写权限。** 同库已识别会话均可更改全局 Ref 和 Map，包括身份入口。新建讨论同库可读，不能作为盲评区。旧私有条目不自动开放。需要隔离时请分开数据目录。
 
 ## 先决定是否需要外部工具
 
@@ -21,19 +25,11 @@
 > 它是什么、值不值得用 → `docs/01-简介.md`；有什么机制 → `docs/02-architecture-机制清单.md`；为什么这样设计 → `docs/03-设计者视角.md`。
 > 装完先用 `mnemos_service({action:"help"})` 查看本地帮助。用 `topic:"start.setup"` 读取新装检查，不必全篇导入[手册](AI快速入门.md)。
 
-## 三十秒摘要（省你十分钟）
+## 安装前先确认三件事
 
-Mnemos 是**装在你机器上的一套「让判断跨会话、跨模型继续可用」的东西** —— 记忆、技能、规则都是普通文件。
-重点不是存了多少，而是**换模型/换会话之后还能被高效用上**。安装有个特点：**代码目录与数据目录是分开的**。
-
-**先确认前提**：本插件跑在 **DeepSeek Harness（DSH）** 里。终端敲 `dsh --version` 出版本号 = 你有了；
-没有的话，先去获取 DSH（本文件只讲插件）。
-
-由此三条，后面的每一步都在为它们服务：
-
-1. **这个包不含任何运行数据，也不含宪法** —— 覆盖安装不会碰到你的记忆；
-2. **只有宪法初始化必须你本人做**（要设密码）；注册插件就是一条命令（见第 2 节），AI 可以代劳，**宪法不该代劳**；
-3. **装完要确认的不是"它跑起来了"，而是"它找对了数据在哪"** —— 看一眼日志就知道。
+1. 代码和运行数据分开放。升级前核对实际数据路径，保留个人配置与完整备份。
+2. 公开包附带默认宪法模板和初始化脚本，不包含你的个人宪法。首次初始化和设置密码由持有者本人完成。
+3. 新装后核对插件来源、版本和实际读取的数据目录。已有个人宪法不要重新初始化。
 
 > **保守起步（推荐第一次就这么做）**：装完先关掉后台维护 —— `heartbeatEnabled: false`（见第 10 节），
 > 只留"写记忆 / 召回 / 任务续接"，确认对你真有用再一项项开回来。
@@ -53,7 +49,7 @@ Mnemos 是**装在你机器上的一套「让判断跨会话、跨模型继续�
 ## 0. 前置
 
 - **DSH 已安装**并能正常启动（终端 `dsh --version`）；
-- 安装不需要 Node.js：`dsh` 自带运行时。
+- DSH 使用自带运行时。单独运行随包脚本需 Node.js `>=22.0.0` 或兼容运行时。指针、讨论与复合挂接需要 `node:sqlite`；数据目录应在支持硬链接的本地磁盘上。建议用 Node.js 24 验证这些功能。
 - 如果走"本地目录安装"（方式 B），那个目录要放在**稳定位置**、之后别随便搬 —— 它在 profile 里是链接引用。
 
 ## 1. 确认装到哪个 profile
@@ -63,82 +59,60 @@ dsh --help                 # 看用法
 ls ~/.dsh/profiles         # 看有哪些 profile（桌面版一般是 desktop）
 ```
 
-记住目标 profile（下文用 `<profile>` 代指）。
+记住目标 profile。命令中的 `<profile>`、`<路径>` 都要替换成实际值，不要保留尖括号。
 
 ## 2. 安装
 
 本包是标准 **bundle**：`package.json` 里带了 `dsh.bundle.patch` 声明，
 所以**装上去它自己会登记到组合树里**，你不用手工改 profile 补丁。
 
-### 方式 A（推荐）：从 npm 装
+### 方式 A：按版本从 npm 安装
 
-> npm 页面：<https://www.npmjs.com/package/dsh-mnemos-continuity>（版本号以那里为准）
-> 项目名仍叫 **Mnemos**；`continuity` 指的是"换会话、换模型之后判断还能接着用"。
+先在 [npm 包页面](https://www.npmjs.com/package/dsh-mnemos-continuity)确认目标版本可用。下列命令指定版本，避免误装另一个 `latest`。
 
-```bash
-dsh plugin --profile <profile> add dsh-mnemos-continuity   # 安装 npm 渠道当前版本；不保证是本候选版
-dsh plugin --profile <profile> add github:<user>/<repo>    # 从 GitHub 直装
+```sh
+dsh plugin --profile <profile> add dsh-mnemos-continuity@1.8.3
 ```
 
-### 方式 B：从本地目录装（想用仓库里的代码、或离线时）
+### 方式 B：从本地安装包使用
 
-```bash
-# 路径可以带引号；Windows 用正斜杠更稳
-dsh plugin --profile <profile> add "link:<解压后**含 package.json 的那一层**的绝对路径>"
+1. 从可信来源取得 `dsh-mnemos-continuity-1.8.3.tgz`。将文件的 SHA-256 与发布方提供的校验值比对。不一致就停止。
+2. 将包解压到**全新、稳定**的目录，确认里面的 `package/package.json` 包名与版本。保留整个目录，不能只拷入口。
+3. 选择含 `package.json` 的那一层建立链接。不要把运行数据放进去。
+
+```sh
+tar -xzf dsh-mnemos-continuity-1.8.3.tgz -C "<已经创建的空目录>"
+dsh plugin --profile <profile> add "link:<解压目录的绝对路径>/package"
 ```
 
-> RAR 解压出来通常多一层（`mnemos/`）—— **必须指到里面有 `package.json` 的那一层**，指到父目录会装错。
->
-> `dsh plugin` 后面接的是 **pnpm 参数**（`add` / `remove` / `why` …），它会在 profile 目录里执行。
-> 装完可以确认它真的进了组合树：
+SHA-256 可用 PowerShell 的 `Get-FileHash -Algorithm SHA256`、Linux 的 `sha256sum` 或 macOS 的 `shasum -a 256` 计算。链接安装仍依赖目标宿主及其可用依赖。
 
-```bash
-dsh --profile <profile> --dump-config | grep dsh-mnemos-continuity
-# 期望看到：  - id: dsh-mnemos   /   name: dsh-mnemos-continuity
-```
+`dsh plugin` 会向目标 profile 的包管理器转发参数。若出现依赖或版本警告，核对宿主与 `package.json` 中的要求，再查插件加载状态。不要跳过版本检查或手改宿主程序。
 
-> **所有安装方式都可能看到一条 peer 依赖告警**（`Issues with peer dependencies found`）——
-> 因为 DSH 的 profile 模板设了 `autoInstallPeers: false`，而 `@deepseek-ai/schemastery` 由宿主提供。
-> **这条告警无害**：插件能正常加载（实测），不用处理。
+## 3. 从旧版升级或回退
 
-<details>
-<summary>如果 <code>dsh plugin</code> 不可用（手工兜底，不推荐）</summary>
+### 升级前，先停写和备份
 
-1. 编辑 `~/.dsh/profiles/<profile>/cordis.patch.yml`：
+1. 找到所有共用此库的实例。核对 `dataFile`、`constitutionFile`、本地工具清单和技能目录。停止所有写入者，按第 11 节保存同一时间点的整套副本。不要在应用运行时只复制主库。
+2. 在隔离副本上核实旧 UUID 能打开。使用过试用版的用户，还要检查固定地址、当前目标及未完成的挂接。旧全局写名单或单键授权不再限制全局写入。
+3. 确认所有共用实例都能读取目标格式，选第 2 节的一种方式更新。使用本地链接时保留旧包，勿用解压覆盖替代备份。
+4. 按第 4 节加载新版本，并按第 6 节检查。若数据路径意外变化，先停写，核对旧路径和备份；不要直接覆盖文件。
 
-```yaml
-- id: dsh-mnemos
-  config: {}          # 配置项见第 10 节，都可省略
-```
+### 哪些操作会改动存储格式
 
-2. 确保该 profile 的 `package.json` 的 `dependencies` 里有本包（`file:` / `link:` 指向解压目录，或版本号）。
-3. 完全重启。
-</details>
+| 操作 | 影响 |
+|---|---|
+| 按 UUID 读记忆、读取已有指针 | 不要求把旧 UUID 转换为指针；只读不升级指针库 |
+| 在 v1 指针库首次创建全局 Map | 指针库升至 v2 |
+| 新建会话 Ref 或 Map | 指针库使用 v3，新条目支持只读分享 |
+| 新建任务讨论 | 讨论库使用 v2；旧讨论不会因重放或追加而开放 |
+| 使用 `attach` 保存并挂接 | 引入独立操作日志和预约见证；目标指针或讨论也受相应格式约束 |
 
-## 3. 更新到新版本（已经装过，要升级）
+### 回退前
 
-好消息：**数据不在这个包里** —— 更新只换代码，不碰你的记忆。
+先停止新写，保留升级后的完整数据，核清待处理请求。用能读新格式的版本记录当前入口和目标 UUID，把必要的目录键及讨论证据另存为旧版能读的记录。先在副本验证旧客户端能按 UUID 读回，再恢复旧包。**降级程序不会降级数据库**。不要修改库版本、混用不同批次的文件，或拿旧备份覆盖新写入。
 
-```bash
-# 方式 A（包名/GitHub 装的）
-dsh plugin --profile <profile> add dsh-mnemos-continuity@latest
-dsh plugin --profile <profile> add github:<user>/<repo>     # 从 GitHub 装的就重装一次
-
-# 方式 B（本地目录装的）：解压新包覆盖同一目录即可（链接路径不变），或解压到新目录后重新 add
-```
-
-然后：
-
-1. **先备份**（稳妥做法）：完全退出 DSH，复制三样（`memory.json`、`constitution.json`、`skills/`，位置见第 11 节）；
-2. **完全重启**（同第 4 节）；
-3. 按第 6 节验证，重点看两处：
-   - `package.json` 里的 `version` 是不是你要的那一版；
-   - `mnemos.log` 里的 `dataFile=` 还是原来那份 —— 若变了，说明路径解析变了（**数据没丢**，把配置指回去即可）。
-
-> ⚠ 不要把数据目录放进代码目录 —— 那样覆盖安装时容易被一起替换掉。
-
-**回滚**：`dsh plugin --profile <profile> add dsh-mnemos-continuity@<旧版本号>`；本地安装则把旧包换回来 + 重启。
-发行方也保留了历次版本存档（`mnemos-历史版本\v<版本>\`）。
+详见 [Ref 回退](docs/pointers.md) · [Map 迁移](docs/maps.md) · [讨论导出](docs/task-logs.md) · [挂接恢复](docs/attachments.md)。
 
 **卸载**：
 
@@ -146,13 +120,11 @@ dsh plugin --profile <profile> add github:<user>/<repo>     # 从 GitHub 装的�
 dsh plugin --profile <profile> remove dsh-mnemos-continuity
 ```
 
-> 卸载**不会删你的数据**（记忆、宪法、技能都在 profile 的数据目录里，见第 11 节）—— 要清干净得自己删那个目录。
+卸载前同样需要备份。移除程序包不等于清理外部数据目录。
 
-> 本版**没有数据格式变更**；将来若有，会在 `VERSION.md` 的版本流水里写明。
+## 4. 确认新版本已加载
 
-## 4. 完全重启（必须）
-
-**完全退出 DSH 再启动** —— 不是刷新页面，也不是"重新加载窗口"。
+使用命令行安装或更新后，完全退出 DSH 再启动；刷新页面不是重启。若使用宿主插件管理器，以其应用回执和下一步提示为准。无论哪种方式，都按第 6 节核验。
 
 ## 5. ★ 初始化宪法（只有你本人能做）
 
@@ -161,7 +133,9 @@ dsh plugin --profile <profile> remove dsh-mnemos-continuity
 ```bash
 # 有 Node（装了 Node.js ≥22）：
 node "<插件目录>/scripts/init-constitution.mjs" --file="<启动日志里 constitutionFile= 打印的那个路径>"
+```
 
+```powershell
 # 没装 Node：用 DSH 自带的运行时跑同一个脚本（Windows）
 $env:ELECTRON_RUN_AS_NODE = 1
 & "<DSH 安装目录>\DeepSeek Harness.exe" --expose-internals `
@@ -179,22 +153,16 @@ $env:ELECTRON_RUN_AS_NODE = 1
 
 ## 6. 验证装好了
 
-1. **看日志**：`…/mnemos/mnemos.log` 每次启动追加三行，第三行是解析依据：
+1. 在插件管理器核对目标 profile、来源、启用状态和版本 `1.8.3`。检查 `mnemos.log` 中 `dataFile=` 和 `constitutionFile=` 的实际路径。
+2. 在新会话向 `mnemos_service` 传下面的 JSON。预期返回 `ok:true`，且 `result.topic` 为 `memory.ref`。此检查只读，不触发维护，也不要求登录外部账号。
 
-   ```
-   mnemos: dataFile=C:\...\profiles\<profile>\mnemos\memory.json
-   mnemos: constitutionFile=C:\...\profiles\<profile>\mnemos\constitution.json
-   mnemos: 解析依据 profileContext=<profile 目录> / DSH_PROFILE_DIR=(未设) / DSH_HOME=(未设) / cwd=...
+```json
+{"action":"help","topic":"mnemos_pointer"}
+```
 
-> **看第一段 `profileContext=` 才是准的**（插件的默认数据目录以它为准）。
-> `DSH_PROFILE_DIR` / `DSH_HOME` 在插件进程里通常是"(未设)"——它们只被注入给 shell 工具，不是插件环境变量。
-   ```
+3. 用 `mnemos_open` 打开一个已知且获准读取的旧 UUID，核对原文。只在隔离环境用合成记录测试新写入。检查指针前确认运行时和磁盘支持；能读取帮助不等于能写 SQLite。
+4. 对照[版本核验](VERSION.md)检查服务目录和原有绑定。先核对权限，不发送真实写入来测试。
 
-   路径不对就改第 10 节的 `dataFile` / `constitutionFile`。**宪法没初始化时会给出可见警告**，不会静默变空。
-
-2. **写一条、再查一条**：让它写一条记忆，然后**新开一个对话**检索 —— 能召回就说明链路是通的。
-
-3. **看工具挂上没有**：让它列出 `mnemos_*` 工具（清单见第 7 节）。
 ## 6b. 换个会话验证交接
 
 1. 在测试任务里写一个有明确范围的结论，保存证据位置和未决问题。记下回执中的记忆 ID；若已开图，同时记下 `taskId` 与 `graphId`。
@@ -209,18 +177,19 @@ $env:ELECTRON_RUN_AS_NODE = 1
 | 工具 | 作用 |
 |---|---|
 | `mnemos_service` | 查本地帮助、发现工具、核对权限和执行获准操作 |
-| `mnemos_task_handoff` / `mnemos_task_gate` | 执行会话签收交接 / 独立评审关卡 |
-| `mnemos_curate` | 整理身份或经验候选 |
-| `mnemos_remember` | 写记忆（自动盖会话标记；可一次完成"写纠正 + 作废旧条"） |
+| `mnemos_task_handoff` / `mnemos_task_gate` | 绑定执行会话提交署名交接 / 独立评审；创建者另用 `mnemos_task_update` 签收 |
+| `mnemos_curate` | 整理可能应用变更，核 `applied`；不是预览 |
+| `mnemos_remember` | 写记忆（自动盖会话标记；可一次完成"写纠正 + 作废旧条"）；可选 [attach 挂接](docs/attachments.md)，不能同时作废旧卡 |
 | `mnemos_recall` / `mnemos_open` | 检索摘要 / 取某条详情 |
+| `mnemos_pointer` | [Ref 和 Map](docs/maps.md)，以及[任务讨论与封写](docs/task-logs.md) |
 | `mnemos_consolidate` | 把本会话的短时记忆归档为长期 |
-| `mnemos_validate` | 通过无工具模型调用核对所给证据，不启动子会话 |
+| `mnemos_validate` | 核对材料看 `status`、`verdict` 或 `code`；不独立证实外部事实 |
 | `mnemos_constitution` | 读宪法（只读） |
 | `mnemos_delete` | **真删除**（不可恢复） |
-| `mnemos_deprecate` / `mnemos_dormant` | 标记作废 / 标"本轮暂时无关"（可撤销） |
+| `mnemos_deprecate` / `mnemos_dormant` | 标记作废 / 标"本会话暂时无关"（可撤销） |
 | `mnemos_propose_skill` | 提议新建技能（failure-fixed 要反例+正例；memory-recurring 要 ≥3 个跨会话事件、正反例至少一种；external-rewrite 要来源记录，且默认只暂存、保留需你确认） |
 | `mnemos_task_open` / `mnemos_task_update` / `mnemos_task_close` / `mnemos_task_done` / `mnemos_task_cite` | 任务图（任务档案/寻址空间）：开图 / 填回执 / 收尾 / 记已完成里程碑 / 登记依赖 —— 派活、跨会话、或会产出多条记忆时用；未完成步骤用宿主 todo，图不复制结论正文 |
-| `mnemos_heartbeat` / `mnemos_maintenance_list` / `mnemos_heartbeat_toggle` | 手动跑一次维护 / 看维护清单 / 关心跳 |
+| `mnemos_heartbeat` / `mnemos_maintenance_list` / `mnemos_heartbeat_toggle` | 运行维护 / 列启用项 / 空参查开关，传 `enabled` 修改 |
 
 ## 8. 后台维护在做什么（心跳）
 
@@ -229,7 +198,7 @@ $env:ELECTRON_RUN_AS_NODE = 1
 `missed_usage`（该用未用判定，**会调 AI**）· `review_skills`（技能评审，**会调 AI**）
 
 **一个定时器跑整张注册表**：`heartbeatIntervalMs` 管的是全部维护任务。
-运行时开关默认在每轮对话开始时被置回开启；要**持久关闭**，在配置里写 `heartbeatEnabled: false`。
+配置允许时新一轮对话会自动开启心跳。要关闭后台自动维护，设置 `heartbeatEnabled:false`。手动执行仍有副作用。结果先查 `skipped` 和 `refresh.ok`，再检查各个维护项。
 
 ## 9. 宿主自动化（替代空闲学习）
 
@@ -304,8 +273,10 @@ v1.7.1 已移除空闲学习：`learner-loop`、`mnemos_learner_kick`、learner 
 
 不确定就看 `mnemos.log` —— 每次启动都打印实际解析到的两个路径。
 
-**要备份三样**：`memory.json`（记忆）· `constitution.json`（宪法）· `skills/`（技能）。
-都是普通文件，复制目录即可；建议**完全退出 DSH 后**备份，避免拷到写了一半的文件。
+**停止所有写入后再备份。** 保存 `memory.json`、`memory-tombstones.json`、`constitution.json`、`skills/` 和本机配置。使用指针时须一并保存同目录 `memory.json.pointers.sqlite` 及配套日志。自定义 `dataFile` 时，指针库名按实际文件名追加 `.pointers.sqlite`。 使用讨论区时，一并保留同基名的 `.task-logs.sqlite` 和配套日志。 使用复合写入时须一并保留 `.attachments.sqlite`、`.attachments.sqlite.guard` 和配套日志。见[恢复与回退](docs/attachments.md)。
+
+自动整理：一并保留 `<dataFile>.identity-dispatch.json` 和 `<dataFile>.experience-dispatch.json`（如存在）。它们只记最近投递预约时间，不是整理结果。预约完成但投递不明时，本轮不重发，等待冷却。无空闲会话则不预约。
+所有共用库的客户端都要理解新格式。换位置或回退前先读[目录迁移与回退](docs/maps.md)。只恢复其中一份可能使映射和目标不一致。
 
 **换位置**：把 `dataFile` 与 `constitutionFile` 显式写上，指向新路径，然后完全重启。
 **多端共用前先备份。** 推荐一个写入实例。不要让不同机器或网络盘上的多实例并发改同一份数据。
@@ -326,8 +297,6 @@ v1.7.1 已移除空闲学习：`learner-loop`、`mnemos_learner_kick`、learner 
 
 ## 13. 这个包**不含**什么（刻意如此）
 
-不含任何运行数据（记忆、技能）、不含宪法、不含你的密钥。
-**所以覆盖安装不会碰到你的记忆**：数据在 profile 目录下，与代码目录分开。
+公开包提供插件、默认宪法模板、脚本和示例，不包含你的运行数据、个人宪法、账号凭据或授权。自定义清单和配方应单独保管，升级前核实备份。
 
-> **使用限制与责任**：这套能力在善意使用下是效率工具，恶意使用会放大后果 —— 四类风险与责任划分
-> 见 README 的「**风险与责任**」一节（很短，建议开自动化或联网前读一遍）。
+使用前请阅读[首页](README.md)的“代价、数据和责任”。

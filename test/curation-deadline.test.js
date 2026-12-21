@@ -5,9 +5,9 @@ import { test } from 'node:test'
 test('curation tool uses only an isolated model and records a validated proposal', async () => {
   const source = await readFile(new URL('../src/index.js', import.meta.url), 'utf8')
   const body = source.slice(source.indexOf('function makeCurateTool('), source.indexOf('function makeConstitutionTool('))
-  const { generateCurationProposal } = await import('../src/curation-material.js')
-  const make = Function('buildOutputSchema', 'curationResult', 'generateCurationProposal', body + '; return makeCurateTool')(
-    () => ({}), x => x, generateCurationProposal)
+  const { generateCurationProposal, curationFailureCode } = await import('../src/curation-material.js')
+  const make = Function('buildOutputSchema', 'curationResult', 'generateCurationProposal', 'curationFailureCode', body + '; return makeCurateTool')(
+    () => ({}), x => x, generateCurationProposal, curationFailureCode)
   let modelCalls = 0, writes = 0, applies = 0
   let onSave
   let target = 'allowed'
@@ -15,7 +15,8 @@ test('curation tool uses only an isolated model and records a validated proposal
     modelCalls++
     assert.equal(request.tools, undefined)
     assert.equal(request.provider, 'mock')
-    yield { type: 'text-delta', text: JSON.stringify({ action: 'experience', keep: [target] }) }
+    const [record] = JSON.parse(request.messages[0].content[0].text.split('\n').at(-1))
+    yield { type: 'text-delta', text: JSON.stringify({ action: 'experience', keep: [target === 'allowed' ? record.id : target] }) }
     yield { type: 'finish', reason: { kind: 'stop' } }
   } }
   const store = { ensureLoaded: async () => {}, refreshFromDisk: async () => {}, findOpenTaskBySession: () => null,
@@ -27,9 +28,10 @@ test('curation tool uses only an isolated model and records a validated proposal
   const agent = { options: { provider: 'mock', model: 'test' } }
   assert.equal((await tool.execute({ action: 'experience' }, { agent })).applied, true)
   target = 'outside'
-  assert.equal((await tool.execute({ action: 'experience' }, { agent })).ok, false)
+  const invalid = await tool.execute({ action: 'experience' }, { agent })
+  assert.equal(invalid.ok, false); assert.match(invalid.code,/INVALID|PROPOSAL|REFERENCE/)
   const controller = new AbortController(); controller.abort()
-  assert.equal((await tool.execute({ action: 'experience' }, { agent, signal: controller.signal })).ok, false)
+  assert.equal((await tool.execute({ action: 'experience' }, { agent, signal: controller.signal })).code, 'CANCELLED')
   assert.deepEqual([modelCalls, writes, applies], [2, 1, 1])
   target = 'allowed'
   const duringSave = new AbortController()
@@ -38,7 +40,23 @@ test('curation tool uses only an isolated model and records a validated proposal
   assert.equal(saved.proposalId, 'p')
   assert.equal(saved.applied, false)
   assert.match(saved.reason, /已取消/)
+  assert.equal(saved.code, 'CANCELLED')
+  store.memories.get('allowed').summary = 'x'.repeat(25000)
+  const large = await tool.execute({action:'experience'}, { agent })
+  assert.equal(large.code, 'CURATION_MATERIAL_TOO_LARGE')
+  assert.doesNotMatch(large.reason, /xxx/)
   assert.deepEqual([modelCalls, writes, applies], [3, 2, 1])
+  store.memories.get('allowed').summary = 'sample'
+  onSave = () => { throw new Error('private message') }
+  const uncertain = await tool.execute({action:'experience'}, {agent})
+  assert.equal(uncertain.code,'SAVE_UNCONFIRMED')
+  assert.doesNotMatch(uncertain.reason,/private message/)
+  onSave = null
+  store.applyCurationProposal = async () => { throw new Error('private message') }
+  const failed = await tool.execute({action:'experience'}, {agent})
+  assert.equal(failed.code,'APPLY_UNCONFIRMED'); assert.equal(failed.proposalId, 'p')
+  assert.equal(failed.applied, undefined)
+  assert.deepEqual([modelCalls, writes, applies], [5, 4, 1])
 })
 
 test('proposal lookup excludes inactive records and other sessions', async () => {
@@ -103,5 +121,16 @@ test('malformed operations are rejected before any curation mutation', async () 
     const result = await MemoryStore.prototype.applyCurationProposal.call(store, record.id)
     assert.match(result.reason, /操作格式无效/)
     assert.deepEqual([...memories.values()], [record])
+  }
+})
+
+test('invalid or stale targets fail before saving or retiring anything, including identity pointers', async () => {
+  const { MemoryStore } = await import("../src/store.js")
+  for(const action of ["identity","experience"]) for(const ops of [{remove:["absent"]},{remove:["a"],keep:["a"]},{replace:[{id:"b",summary:"x"}]},{add:[{summary:"x",evidenceIds:["absent"]}]}]){
+    const records=[{id:"a",category:action,source:"autobiography",tags:[]},{id:"b",source:"autobiography",category:action,supersededBy:"a"},
+      {id:"p",source:"internal",tags:["curation-proposal","curation:"+action],detail:JSON.stringify({action,...ops})}]
+    const store={ensureLoaded:async()=>{},memories:new Map(structuredClone(records).map(x=>[x.id,x]))}
+    const result=await MemoryStore.prototype.applyCurationProposal.call(store,"p")
+    assert.equal(result.ok,false); assert.deepEqual([...store.memories.values()],records)
   }
 })

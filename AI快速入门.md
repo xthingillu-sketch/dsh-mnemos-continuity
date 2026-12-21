@@ -21,6 +21,9 @@
 
 分类和搜索只返回条目标题与 ID。按 `nextOffset` 翻页，指定条目或完整工具名才取正文。若已知道工具名，直接查它，不必先列目录。`help` 查用法，`search` 找已接入的外部工具，`mnemos_recall` 查自己的历史。
 
+精确条目只传 `action`、`topic`。`topic:"open"` 会撞名，请用 `memory.open` 或 `task.open`。目录分页用 `offset:nextOffset`，每页至多 8 项。
+`query` 最多 128 字符；按短词搜，空格分隔的词须全部命中。支持常见中文问句和标点，不理解所有自然语言。无匹配时减少条件，或直接用完整工具名。
+
 [网关配置指南](docs/service-gateway.md) · [离线示例](examples/gateway/README.md) · [安装与备份](INSTALL.md)
 
 ### `start.setup` 首次安装和空状态验收
@@ -93,7 +96,7 @@
 
 1. 读宪法；
 2. 写一条 `other + identity-backup`；
-3. 写一条 `identity-pointer`，摘要含触发条件、维护条件和 `open:<备件ID>`；
+3. 写一条 `identity-pointer`，摘要含触发条件、维护条件和 `open:<备件ID>` 或已回读的 `open:ptr:global/…`；
 4. 确认身份回执 `injected === true`；
 5. `mnemos_recall({ source:'autobiography', category:'other' })` 找到备份；
 6. `mnemos_open({id})` 读回全文；
@@ -120,24 +123,82 @@
 ## `memory` 记忆写入、召回、纠错与归档
 
 ### `memory.write` 写一条可独立恢复的记忆
-<!-- help: mnemos_remember 写入 记住 保存 偏好 标签 -->
+<!-- help: mnemos_remember 写入 记住 保存 偏好 标签 写记忆 记一条 保存记忆 -->
 
 `mnemos_remember({summary:"导出改用 UTF-8，旧系统除外",content:"谁确认、验证方法、例外、证据地址和失效条件",tags:["导出","编码"]})`。只存真实判断，不把示例当事实。
-摘要脱离上下文仍能懂；关键术语可加英文，标签选 2–5 个。明确偏好和约束立即记；关键结论可标 `salience:"high"`。外部材料带 `source:"external"` 并记原始出处。保留返回的 id，回读核验。
+摘要脱离上下文仍能懂；关键术语可加英文，标签选 2–5 个。明确偏好和约束立即记；关键结论可标 `salience:"high"`。外部材料带 `source:"external"` 并记原始出处。保留返回的 id，回读核验。 要把新记录挂到指针，见 `memory.attach`。
+
+普通成功用 `id` 读回，不要求 `ok:true`。身份写入另核 `inject.injected`（`identity.types`、`identity.budget`）；纠错逐项看 `superseded[].ok`（`memory.correct`）。
+传 `attach` 才用 `ok` 判断复合请求；`attachmentPending:true` 先核 `memoryId`、`memorySaved` 和当前映射，不要换号再写。
 
 ### `memory.recall` 按主题、标签或任务号找回记录
-<!-- help: mnemos_recall 搜索 检索 恢复 历史 召回 -->
+<!-- help: mnemos_recall 搜索 检索 恢复 历史 召回 查记忆 查询一条记忆 找回记忆 查刚才的约定 从记忆里找 -->
 
 `mnemos_recall({query:"导出 编码",limit:5})` 先取摘要。刚才的讨论用 `mode:"session"`；有任务号优先传 `taskId`。按 `tags`、`source`、`category` 缩小范围，历史归档需显式 `includeArchives:true`。
 未命中不等于没记过。换术语或查标签，再用返回 id 打开详情。需要跨会话的判断不要只依靠当前上下文。
+`mode:"session"` 是优先而非隔离。多个标签取交集；`offset` 从 0 起。需要继续旧任务查 `task.open`。
 
 ### `memory.open` 打开原文，查证据和替代关系
-<!-- help: mnemos_open 详情 证据 原文 id -->
+<!-- help: mnemos_open 详情 证据 原文 id 按编号读取 查原文 打开原文 -->
 
 `mnemos_open({id:"<召回返回的 id>"})`。先看 `found`，再核对正文、来源、有效期与替代关系。`supersededBy` 指向后续记录时要追到新结论。对外部事实，再回到原始材料核对。任务图的 `graphId` 也可以这样打开。
 
+也可传 `ptr:session/试点/窗口`。加 `@1` 固定第 1 版映射。`open:` 只是文中的标记，不随参数传入。单条的 `id` 是实际记忆 ID；目录不含单条正文。见 `memory.ref` 和 `memory.map`。
+只有 Map/Log 目录可用 `limit` 和 `cursor`，`after` 仅限讨论目录首次读取。UUID、Ref、单键和单条都只传 `id`。误传会返回 `INVALID_ARGS`，不要按丢失处理。
+
+### `memory.ref` 智能指针：创建、换址和回查单个目标
+<!-- help: mnemos_pointer 智能指针 换址 Ref opId expectedRev 版本冲突 切换目标 -->
+
+入口仍指向旧卡？先核对上次请求。若普通保存已成功、从未发过换址，才用新操作号做首次 `set`。若请求带 `attach` 且结果不明，先查 `memory.attach`，不要另发 `set`。不清楚时先问发起人。
+
+`mnemos_pointer` 只管理引用，不复制正文。目标必须是已有记忆的真实 UUID。以下是同一会话的示例，先替换两个目标占位符。
+
+```jsonl
+{"action":"create","type":"ref","id":"ptr:session/试点/窗口","target":"<第一张卡的 UUID>","opId":"window-1"}
+{"action":"set","id":"ptr:session/试点/窗口","expectedRev":1,"target":"<新卡的 UUID>","opId":"window-2"}
+{"action":"inspect","id":"ptr:session/试点/窗口"}
+{"action":"history","id":"ptr:session/试点/窗口","limit":10}
+```
+
+读取用 `mnemos_open({id:"ptr:session/试点/窗口"})`。确认 `resolution.rev` 和 `id` 后再处理旧卡。`@1` 只固定旧映射，不冻结旧正文；目标硬删后不可还原。`close` 需要 `expectedRev` 和新 `opId`，关闭后名称不可复用。
+
+同一请求重试沿用原 `opId`。参数改变需新号。`CONFLICT` 先重读，再决定是否改写。`STORE_UNAVAILABLE` 停止写指针，仍可按 UUID 读原文。`ptr:global/…` 同库所有已识别会话均可读写，无需白名单。`ptr:session/…` 是本会话读写短名；新会话指针可用 `ptr:session-id/<pointerId>` 同库只读分享（填创建回执的指针 UUID，不是目标 UUID），旧会话指针不自动公开。新建会话指针会升级指针库至 v3。目录见 `memory.map`，讨论见 `task.log`。
+
+每个新写使用新的 `opId`，同一会话同一作用域内，跨地址也不能复用。`OP_REUSED` 先核历史，禁止换号盲写。`target` 只填有效记忆 UUID。目录查 `memory.map`；讨论查 `task.log`；保存并指向新记录查 `memory.attach`。
+
+### `memory.map` 目录按键换址、固定分页与取证
+<!-- help: Map 目录 按键 并发 更新 目录翻页 expectedKeyRev 线程卡 任务取证 写进目录 把一条记录写进目录 目录按键 修改一个键 -->
+
+`mnemos_pointer` 同时支持 Ref 和 Map。全局目录同库可读写；会话目录由创建者通过短名修改，新目录可用 `ptr:session-id/<pointerId>#键` 跨会话读。旧私有目录不自动公开。先用副本试验，旧客户端不能使用升级后的指针库。
+
+```jsonl
+{"action":"create","id":"ptr:session/演示/目录","type":"map","opId":"dir-init"}
+{"action":"put","id":"ptr:session/演示/目录","key":"视频","target":"<真实记忆 UUID>","expectedKeyRev":0,"opId":"dir-video"}
+{"action":"inspect","id":"ptr:session/演示/目录","key":"视频"}
+```
+
+`put/remove` 比较键版本 `expectedKeyRev`，不是整表 `rev`。只有从未写过的键用 0。删键后保留键版本，重建先 `inspect` 查 `currentKeyRev`。`CONFLICT` 要重读，不能覆盖；重试未知结果时保持请求与操作号不变。
+
+`mnemos_open({id:"ptr:session/演示/目录"})` 只列有限摘要。`hasMore` 为真时携同一 `id` 和 `cursor:nextCursor` 翻页。`#视频` 取现行目标；`@2#视频` 固定目录第 2 版中的目标。映射固定，正文不冻结。
+
+目录取证用全局显式键，Ref 取证用全局固定修订。任务日志可选本图单条，见 `task.log`。不能直接交整表或会话地址。详见 `task.cite` 和 `task.done`。
+
+### `memory.attach` 复合写入和中断恢复
+<!-- help: attach attachmentPending memoryId memorySaved 挂接 恢复 重试 操作号 复合写入 保存并挂接 写入并挂接 恢复中断 挂接失败 -->
+
+先核对原请求是否带 `attach`。普通保存且从未请求换址，查 `memory.ref`。复合请求断线不要拆成普通保存和单独换址。
+
+`mnemos_remember({summary:"阶段交接",content:"验证结果和下一步",attach:{action:"create",type:"ref",id:"ptr:session/试验/入口",opId:"turn-1"}})`。这是多步提交，**不保证原子**。不传 `attach` 就是原写法。
+
+只支持 `create` 新 Ref、`set` 带 `expectedRev`、已有 Map 的 `put` 带 `key` 和 `expectedKeyRev`、已有讨论区的 `append`。追加须同图 `taskId` 和 `task:T` 标签，回复可带 `replyTo`。不要填 `target`、作者、交接标签、身份或 `supersedes`。只能用 internal、external 或 validation。 全局不用额外授权；分享地址不可写。
+`attach.id` 只填基地址，不带 @修订 或 #选择器。`summary`、`content` 不得留空；不要带 `assign:`、身份指针、任务图、评审、交接和收尾保留标签。
+
+先检查 `ok`。成功时 `id` 与 `memoryId` 相同，再回读地址；`attachment` 是原操作的历史回执，不保证现在仍指向它。失败时 `attachmentPending:true` 才会给 `memoryId`；`memorySaved` 表示当时能否确认记录仍存在。不要据此恢复硬删记录。冲突先核对新版本，保留新卡，不提前停用旧入口。
+
+映射发布前会先保留候选回执；核不到原生回执只报待处理，不重建映射。断线只用原会话、原 `opId` 和原参数重试。`OP_REUSED` 不改号盲写；`STORE_UNAVAILABLE` 停写核库。撤权不披露旧回执。原日志、见证、主库、墓碑、指针库、讨论库及配套日志按同批副本恢复。更多见包内 `docs/attachments.md`。
+
 ### `memory.correct` 纠正旧结论，同时作废旧记录
-<!-- help: 纠错 supersedes 更新 冲突 修正 替换 替换旧结论 替换方法 替换记忆 证伪 覆盖 修改旧记忆 -->
+<!-- help: 纠错 supersedes 更新 冲突 修正 替换 替换旧结论 替换方法 替换记忆 证伪 覆盖 修改旧记忆 纠正旧结论 纠正 结论错误 修改结论 -->
 
 先用 `mnemos_recall` 定位旧条，再 `mnemos_open` 确认是哪条判断失效。用 `mnemos_remember({summary:"新结论及边界",content:"原证据、反例、新依据和适用范围",tags:["纠错","主题"],supersedes:["<旧 id>"]})`。
 回看写入回执和旧条的 `supersededBy`。若提示另有冲突，先核对再处理。单纯过期而无替代结论，查 `memory.deprecate`。
@@ -148,7 +209,7 @@
 `mnemos_deprecate({ids:["<id>"],reason:"依据已失效"})`。记录仍保留，正常召回避开旧条。检查 `deprecated` 与 `failed`。有新结论用 `memory.correct`，暂时无关用 `memory.dormant`。
 
 ### `memory.dormant` 会话内临时降权与恢复
-<!-- help: mnemos_dormant 无关 降权 取消 隐藏 -->
+<!-- help: mnemos_dormant 无关 降权 取消 隐藏 暂时无关 暂时不重要 让它暂时不重要 恢复降权 -->
 
 `mnemos_dormant({ids:["<id>"],reason:"当前任务无关"})` 只在本会话降低相关性，不永久隐藏。恢复用 `unmark:true`。新写的暂时无关记录可用 `source:"dormant"`，外部来源不能因此丢掉外部标记。
 
@@ -158,9 +219,10 @@
 `mnemos_delete({id:"<明确授权的目标 id>"})` 是不可恢复的真删除。先确认授权和精确目标，检查是否有依赖，确认回执 `deleted`。一般纠错保留来源和历史，不应真删。该调用不保证擦除所有历史备份或外部副本。
 
 ### `memory.archive` 会话收尾、压缩上下文与长期归档
-<!-- help: mnemos_consolidate 长期 归档 折叠 上下文 -->
+<!-- help: mnemos_consolidate 长期 归档 折叠 上下文 归档会话 收尾存档 -->
 
 先保存影响下次工作的决定、进度和证据位置，再用 `mnemos_consolidate({newSummary:"本次会话的目标、结果与未决问题"})`。检查 `archived`、范围和回执 ID。它面向当前会话，不替代任务图收尾。
+未关闭任务和隔离验证记录受保护，查看 `protected`。已关闭任务成果可收录进本会话归档；不能据此推断原成果已降层。
 上下文紧张时先把稍后可恢复的大块结果存成摘要和指针；原文仍在参与当前判断时不要提前丢弃。归档不是永久删除。
 
 ### `memory.hints` 联想激活：线索不是结论
@@ -202,7 +264,7 @@
 
 | 层级 | 回答什么 | 放什么 |
 |---|---|---|
-| 身份指针 `identity-pointer` | 什么时候用？什么时候维护？ | 触发条件、维护条件、`open:<备件ID>` |
+| 身份指针 `identity-pointer` | 什么时候用？什么时候维护？ | 触发条件、维护条件、`open:ptr:global/…` 或 `open:<备件ID>` |
 | 身份备件 `identity-backup` | 具体怎么做？ | 查找、操作、记录、更新、异常处理与核验方法 |
 | 具体记忆或外部文档 | 这一次依据什么？ | 独立事实、偏好、决策、原文、代码、版本和证据 |
 
@@ -217,7 +279,7 @@
 
 - **触发条件**：遇到什么任务，在何时打开哪份备件。写可观察的动作，不写“必要时”。
 - **维护条件**：什么变化会让内容失效，届时应更新哪一层。例如“验收口径变更时换版备件”。不要只写“定期维护”。
-- **地址**：`open:<备件真实ID>`。标签不是 ID；先写备件、回读成功，再引用回执中的 ID。
+- **地址**：先写备件、回读成功。可直接用 `open:<备件真实ID>`，常换版的入口建议先建全局 Ref，再用 `open:ptr:global/…`。确认实际目标 UUID 匹配；标签不是地址。
 
 ```text
 模板：在〈场景〉前打开备件；当〈变化〉发生时〈维护动作〉。open:<备件ID>
@@ -253,7 +315,10 @@ guide = mnemos_remember({
   content:"查找：按 acceptance 和项目标签取记录，打开适用版本的验收标准和原报告。操作：逐项比对；缺证据标未确认。记录：每次验收独立写一条，标签为 acceptance 和项目名，保留版本、结论、缺口及原报告地址。维护：报告纠错只替换该条；标准或证据路径变化时换版备件，复测已知项目并排除同名旧项目。"
 })
 mnemos_open({id:guide.id})
-line = "项目交付前查验收备件；标准或证据位置变更时更新备件。open:" + guide.id
+addr = "ptr:global/identity/acceptance"
+created = mnemos_pointer({action:"create",type:"ref",id:addr,target:guide.id,opId:新操作号})
+// 仅在 created.ok，且 mnemos_open({id:addr}) 读到 guide.id 时继续。
+line = "项目交付前查验收备件；标准或证据位置变更时换址。open:" + addr
 pointer = mnemos_remember({
   source:"autobiography", category:"identity", identityStatus:"core",
   tags:["identity-pointer","acceptance-guide"], summary:line, content:line
@@ -263,15 +328,17 @@ pointer = mnemos_remember({
 检查 `pointer.inject.injected`。再从注入的地址打开备件，按 `mnemos_recall({tags:["acceptance","项目甲"]})` 查记录。首次没有报告就明确缺口，不能写成已验收。
 
 这里的触发条件是“项目交付前”，维护条件是“标准或证据位置变化”。新增项目报告不需要改指针。
+若已有同名入口，先读当前目标与 `resolution.rev`。仅换备件时按 `identity.maintain` 更新 Ref；不关闭、不重复创建。
 
 ### `identity.maintain` 维护与换版：先验证新链路，再退役旧入口
-<!-- help: 指针失效 断链 维护指针 换版 修复 旧入口 迁移 -->
+<!-- help: 指针失效 断链 维护指针 换版 修复 旧入口 迁移 备件换版 更新备件 -->
 
 先判断哪层发生变化。不要为了更新一条事实重建整套入口。
 
 - **事实变化**：新事件另记；同一判断被证伪，用 `supersedes` 替换对应旧条。若备件直接引用旧 ID，更新引用或沿替代关系核实当前记录。
 - **触发或维护时机变化**：只换指针，复用可读的原备件。
-- **操作规则变化**：先写新备件，保留旧标签的兼容查法。用已知记录核对新流程，再写指向新备件的指针，用 `supersedes:[旧指针ID]` 替换旧入口。核对注入、实际地址与原记录后，确认没有其他入口依赖旧备件，才用 `mnemos_deprecate` 退役它。底层数据不随流程换版。
+- **操作规则变化，入口是全局 Ref**：先保存并回读新备件；核对现行目标和版本，用 `mnemos_pointer` 的 `set` 加 `expectedRev` 换址。再 `mnemos_open` 验证目标 UUID、来源和版本。冲突时重读合并，不能盲覆盖。不改固定身份钩子；旧备件在确认无需回退或引用后再退役。
+- **操作规则变化，旧入口是 UUID**：先写新备件，保留旧标签的兼容查法。用已知记录核对新流程，再写指向新备件的指针，用 `supersedes:[旧指针ID]` 替换旧入口。核对注入、实际地址与原记录后，确认没有其他入口依赖旧备件，才用 `mnemos_deprecate` 退役它。底层数据不随流程换版。
 
 若新入口未注入，不要先废弃旧备件。检查旧指针是否仍有效；若已被替换，创建指回可用备件的新入口并核验。遇到旧式“我会做 X”指针，先补齐备件说明，再补触发和维护条件，不要批量猜测。
 
@@ -323,24 +390,25 @@ pointer = mnemos_remember({
 `reason: "requested-candidate"` 是你自己显式要求 candidate，不算失败，但它不会注入、不会召回。
 
 ### `identity.window` 最近窗口：跨会话接着做
-<!-- help: 滚动 继续 交接 窗口 -->
+<!-- help: 滚动 继续 交接 窗口 换窗口 更新窗口 滚动窗口 合并线程 最近窗口 -->
 
 触发条件是“用户要求继续未完成任务”；维护条件是“阶段收尾或恢复方法改变”。以下是可选的组织方式，不是自动切换功能。
 
-**常驻指针示例**：继续任务前打开窗口备件；阶段结束时更新窗口，恢复规则变化时换版备件。`open:<窗口备件ID>`
+**常驻指针示例**：继续任务前打开最近窗口；阶段结束时合并各线程并按版本换址。`open:ptr:global/window/current`
 
 **备件中的操作说明**：
 
 1. 查找：先确定任务归属。按 `recent-window` 与任务标签查有效窗口，核对会话、任务和版本；不要把其他会话的最新记录当成本任务进度。
 2. 使用：打开窗口后回查任务图与原始证据，确认未决问题和下一步。记录冲突时先核实，不凭时间戳自动覆盖。
 3. 记录：每个有效阶段写一条独立窗口记忆，保留任务号、会话、上个窗口地址、已完成事项、证据位置、未决事项与下次入口。不复制完整对话。
-4. 维护：阶段完成时验证新窗口可读，再替换同范围旧状态。按标签定位时不必每次改指针；若采用直接指向最新窗口的滚动模式，每个新备件都须带上操作说明和窗口记录地址，并同步换指针。
+4. 维护：先归档原窗口，再写并核对新卡。全局 Ref 用 `set`、原 `expectedRev` 和新 `opId` 改指，不改固定钩子。冲突重读并保留其他会话条目。核实新目标后再退役旧卡。
+   例如先 `w=mnemos_open({id:"ptr:global/window/current"})`。归档旧文，合并本会话条目，保留其他会话原文。另存并核验新卡后，`mnemos_pointer({action:"set",id:"ptr:global/window/current",target:新卡.id,expectedRev:w.resolution.rev,opId:新操作号})`。看到窗口不是执行他人任务的授权。
 5. 检查：重新打开任务后能恢复进度，其他任务不会误入；历史归档见 `identity.rotate`。
 
 ### `identity.rotate` 迁移旧窗口，限制历史膨胀
 <!-- help: 窗口归档 迁移 清理 -->
 
-下面的数量和天数只是示意策略，非自动删除规则。先核实新入口能打开，再作废旧指针。
+下面的数量和天数只是示意策略，非自动删除规则。先核实新入口。滚动时保留同一全局 Ref，不关闭或重建。
 `other` 仍然是自传体，不会自动消失。  
 如果只滚动、不清理，`recent-window` 会无限膨胀，最后把 `other` 变成第二个上下文垃圾场。
 
@@ -398,9 +466,16 @@ other 里无限长的 recent-window 链
 ```
 
 ### `identity.curate` 整理身份或经验候选
-<!-- help: mnemos_curate curation 身份整理 经验整理 -->
+<!-- help: mnemos_curate curation 身份整理 经验整理 整理失败 整理经验 提案未应用 -->
 
 `mnemos_curate({action:"identity"})` 或 `mnemos_curate({action:"experience"})`。这是可能应用变更的操作，不是只读预览。核对 `ok`、`applied`、`reason` 和 `revisionId`；有提案不等于已生效。
+
+`ok:true` 可能只表示提案已保存。只有 `applied:true` 才算已应用。`APPLY_REJECTED` 看原因，不替代历史版本。身份提案应写 kind；旧数据缺省按 rule。
+- `CURATION_MATERIAL_TOO_LARGE`：脱敏后序列化材料超过 24000 字符，未调用模型。不要自动删除或截断记录。
+- `CURATION_MODEL_TRANSPORT` / `CURATION_RESPONSE_TOO_LARGE`：模型通道未完成 / 回复超限。`CURATION_JSON_INVALID`：不是完整的 JSON 回复。`CURATION_SHAPE_INVALID`：操作结构、类目或摘要不符。
+- `CURATION_REFERENCES_INVALID` / `CURATION_EVIDENCE_INVALID`：目标 / 证据不属于这次材料。`CURATION_CANDIDATE_TARGET`：身份候选只能作证据。`CURATION_TARGET_OVERLAP`：同一条被重复处理。旧版通用错误码不能反推具体原因。`CURATION_UNKNOWN` 不猜根因。
+- `TIMEOUT` / `CANCELLED`：先查有无 proposalId。`SAVE_UNCONFIRMED` / `APPLY_UNCONFIRMED`：核对提案和修订，不自动重试。
+
 #### 身份整理
 
 - 合并/替换身份；
@@ -421,7 +496,7 @@ other 里无限长的 recent-window 链
 这是已有记忆工具的组合用法，不新增存储或自动授权。身份只保留触发、维护条件和地址，备件写查找、记录与维护方法，偏好逐条独立保存。
 
 1. **先查旧入口**。按 `identity-pointer` 与 `preference-guide` 查现有指针；已有则打开目标，避免重复。首次建立时，用 `mnemos_remember` 写 `source:"autobiography"`、`category:"other"`、`tags:["identity-backup","preference-guide"]`。正文写明下面的查找、记录、维护方法和分类词表，不列具体偏好或记录 ID。
-2. **固定入口**。核对导航可读后，用 `category:"identity"`、`source:"autobiography"`、`identityStatus:"core"`、`tags:["identity-pointer","preference-guide"]`。触发条件和维护条件都写入摘要：“记录或应用用户偏好前先查备件；分类或维护规则变化时更新备件并换指针。open:<导航真实ID>”。检查 `inject.injected`，再沿指针打开。
+2. **固定入口**。核对导航可读，并按 `identity.example` 建立或核实下述全局地址后，用 `category:"identity"`、`source:"autobiography"`、`identityStatus:"core"`、`tags:["identity-pointer","preference-guide"]`。触发条件和维护条件都写入摘要：“记录或应用用户偏好前先查备件；分类或维护规则变化时核对新导航并按版本换址。open:ptr:global/identity/preferences”。检查 `inject.injected`，再沿指针打开。
 3. **逐项保存**。先查重。一个能独立改变的偏好写一条，记明用户依据、范围、例外和失效条件。只记明确的长期选择，不把一次要求或推测当通则。以下为虚构示例：
 
 ```json
@@ -429,42 +504,70 @@ other 里无限长的 recent-window 链
 ```
 
 4. **按需定位**。例如 `mnemos_recall({source:"autobiography",category:"other",tags:["user-preference","pref-communication"]})`。标签取交集；不同场景分别查。可用 `pref-workflow`、`pref-memory`、`pref-tools`、`pref-content`、`pref-quality`。无命中先只查公共标签，必要时放宽来源和分类查旧记录，按 `offset` 翻页。用 `mnemos_open` 核原文和适用范围。偏好不替代当前指令、身份核验或审批。
-5. **分开维护**。偏好改变，用 `supersedes` 替换对应旧条；明确撤回用 `mnemos_deprecate`。仅查找方式变化时，先写新导航并验证旧标签仍能找到原记录，再用新指针替换旧指针。确认注入和目标可读后才作废旧导航。保留原偏好 ID 和正文；切换失败先恢复有效入口。
+5. **分开维护**。偏好改变，用 `supersedes` 替换对应旧条；明确撤回用 `mnemos_deprecate`。仅查找方式变化时，先写新导航并验证旧标签仍能找到原记录，再按 `identity.maintain` 换址，全局 Ref 不替换钩子。确认注入和目标可读后才作废旧导航。保留原偏好 ID 和正文；切换失败先恢复有效入口。
 
 ## `task` 任务图、派活、回执与独立评审
 
 ### `task.open` 开任务图与跨会话续接
-<!-- help: mnemos_task_open 开图 任务图 续接 graphId taskId -->
+<!-- help: mnemos_task_open 开图 任务图 续接 graphId taskId 上轮进度 上次进度 上次任务做到哪了 续接任务 -->
 
 `mnemos_task_open({goal:"交付可复核结果",assignments:[{id:"a",task:"核对输入"}]})`。独立工作可省略分工。长分工需子图时设 `checkpointRequired:true`。保存 `taskId` 用于任务操作，`graphId` 用于 `mnemos_open({id:graphId})`。
 续接先 `mnemos_recall({taskId})` 核原图与进度。建立新图时用 `links:[{taskId:旧任务号,relation:"continues",why:"尚需验证交付物"}]`，不改旧图。跨会话、多步依赖或使用宿主待办时开图；单步小事直接记忆。
+父分工指定 `checkpointRequired:true` 后，执行者用 `mnemos_task_open({goal,checkpointOf:{taskId:父任务号,assign:分工号}})`。父图须开放，不能是父图创建者；已绑定时必须是本人。保留子图的 `graphId` 作 `childGraphId`。
+
+### `task.log` 任务讨论、回复与增量读取
+<!-- help: 任务讨论 追加 回复 订阅 序号 task.log Log append after replyTo throughSeq 冻结清单 -->
+
+任务图创建者用 `mnemos_pointer` 建一个公共讨论区。`T` 换成 `taskId`，不是 `graphId`。执行者须已在图上绑定。讨论不能代替 `mnemos_task_handoff`、创建者签收或独立评审。 本版新讨论同库可读，只有图主和当前绑定的执行会话能追加；评审只读，旧讨论不扩权。
+
+```jsonl
+{"action":"create","type":"log","id":"ptr:task/T/discussion","opId":"start"}
+{"action":"append","id":"ptr:task/T/discussion","target":"<自己的任务记忆 UUID>","opId":"idea-1"}
+{"action":"append","id":"ptr:task/T/discussion","target":"<自己的回复 UUID>","replyTo":1,"opId":"reply-1"}
+```
+
+先用 `mnemos_remember` 保存本人记录，传 `taskId` 和 `tags:["task:T"]`。发言成功才有 `seq`。超时重试沿用原会话、操作号和全部参数；不能换号重发。
+
+`mnemos_open({id:"ptr:task/T/discussion",after:0,limit:10})` 从头读摘要。后续页保留原地址并传 `cursor:nextCursor`。读完整批并处理成功后，自己记下 `throughSeq`，下批作为 `after`。其他人读取不会推进你的进度。
+
+`#2` 打开第 2 条，`@3#2` 固定修订。`freeze` 是只读清单，不封写。图主用 `mnemos_task_cite` 或 `mnemos_task_done` 固定同图单条证据；不能引用整区。关闭或过期会封写。仅共享适合本库公开的材料，不提供保密讨论或盲评。
 
 ### `task.done` 登记已完成的里程碑
 <!-- help: mnemos_task_done 进度 里程碑 产物 -->
 
 先用 `mnemos_remember({taskId,summary,content,tags})` 保存证据，再用 `mnemos_task_done({taskId,text:"交付物已验证",memoryId})` 引用本任务记录。文字尽量控制在 80 字内。未做的步骤放待办，不写入已完成。
+只允许创建图的会话登记。`memoryId` 可省略；传证据时核实其 `task:<任务号>` 标签。核 `ok` 和 `truncated`，不能用同名文件替代已固定的证据。
+
+也可用 `ptr:global/产物@3` 或 `ptr:global/项目@4#报告`。先确认目标属于本任务。图中固定实际 ID、版本和摘要校验值，不能用目录代替单条。 本任务讨论证据可用 `ptr:task/T/discussion#2`。
 
 ### `task.cite` 引用现有记忆与技能
 <!-- help: mnemos_task_cite 依赖 引用 技能 -->
 
 `mnemos_task_cite({taskId,ids:["<记忆 id>","skill:<技能名>"],why:"核对输入格式"})`。引用已有材料，不复制全文。核查 `added`、`skipped` 和有效性；外部来源和作废状态以原记录为准。
+仅创建者会话可登记。任务图不是引用项，前序图用开图 `links`，不要交给 `ids`。
+
+指针取证请选全局 Ref 修订或目录键，如 `ptr:global/知识#定理`。会把当时的目录修订及目标一并固定。`TARGET_CHANGED` 表示证据内容已变；回到原记录核验。硬删后不能恢复内容。 同图讨论单条用 `ptr:task/T/discussion#2`，不能交整区或其他任务的讨论地址。
 
 ### `task.assign` 分工与绑定执行会话
-<!-- help: mnemos_task_update 派活 分工 绑定 采用 -->
+<!-- help: mnemos_task_update 派活 分工 绑定 采用 绑定执行者 签收回执 -->
 
 创建者先开图，把目标、背景、约束和证据地址写在图中。子代理只接角色、纪律、graphId、assignId，先打开图。
 启动后创建者调用 `mnemos_task_update({taskId,assign:"a",status:"pending",workerSessionId})`。核对签收回执后再以 `status:"done"` 和 `handoffId` 采用。部分完成用 `partial`，受阻用 `blocked`。缺回执不得默认成功。
+初次绑定必须是尚未绑定的 pending 分工，不传 handoffId 或 childGraphId。签收示例 `mnemos_task_update({taskId,assign:"a",status:"done",handoffId})`；不可复用别的分工回执。
 
 ### `task.handoff` 执行会话如何交接
-<!-- help: mnemos_task_handoff 交接 回执 handoffId 子代理 workflow -->
+<!-- help: mnemos_task_handoff 交接 回执 handoffId 子代理 workflow 交接失败 签名交接 -->
 
 已绑定：指定执行会话调用 `mnemos_task_handoff({taskId,assign:"a",summary:"结果摘要",content:"结论、依据、限制"})`。长分工附 `childGraphId`。将 `handoffId` 与结论返回创建者。
 未绑定：用 `mnemos_remember`，标签含 `task:<taskId>` 和 `assign:<分工id>`，返回记忆 ID。只写短时结果，不自行长期归档。不要将同一回执用于两个分工。workflow 同样核对签名和归属。
+绑定交接须为指定的执行会话且分工未完成，摘要 1–500、正文 1–24000 字符。要求检查点时交本人本分工的子图 ID；提交通知不等于被父图签收。
 
 ### `task.review` 独立评审、返工和放弃
 <!-- help: mnemos_task_gate reviewGates 评审 闸门 rework -->
 
 创建者调用 `mnemos_task_gate({taskId,action:"assign-reviewer",reviewerSessionId})`。评审从图中读最新 `planVersion` 后批准；收到证据后重开图，按当前 `submissionId` 作裁决。
+`assign-reviewer` 限 proposed 计划，必传独立 `reviewerSessionId`，不要求 `gateId`。`revise-plan` 提供非空 `reviewGates`。`submit` 需计划已批准且有指定评审，带 `gateId` 并至少给 `claims` 或 `evidenceIds` 之一。`verdict` 带 `gateId` 与当前提交号。
+上限：12 个关卡，id 40 字符；判据 500；提交声明 2000；证据最多 20 条，每条 240；缺口及返工清单各最多 10 条。提交后重开图核对，长证据单独保存。
 更高要求的长任务，可以在开图时预先规划评审阶段：
 
 ```text
@@ -501,10 +604,11 @@ mnemos_task_open({
 <!-- help: mnemos_task_close 关闭 scratch keep -->
 
 `mnemos_task_close({taskId,conclusion:"已验证事项及剩余限制"})`。关闭前核对未完成分工、证据和必审关卡。`scratch` 默认丢弃，需要保留的另加 `keep`。
-检查 `ok`、`missing`、`blockedGates` 及归档回执。明确放弃才用 `abandoned:true`，不能说成评审通过。
+检查 `ok`、`missing`、`blockedGates` 及归档回执。明确放弃才用 `abandoned:true`，不能说成评审通过。 如有讨论，核对 `discussion.throughSeq` 与 `discussion.closed`。封写成功、图保存失败时，重新核对并重试关图，不能自动重开。
+仅创建者会话可关闭。`newSummary` 在已有事件上追加摘要，不覆盖旧文。`ok` 不等于分工全部通过，检查 `missing`。
 
 ### `task.parallel` 长链任务的独立切面与交接范例
-<!-- help: 并行 协作 子图 子代理 长任务 -->
+<!-- help: 并行 协作 子图 子代理 长任务 多会话协作 多人协作 -->
 
 长任务里，上下文会被工具输出、局部细节和历史推理淹没。  
 这时不要只靠“再多想一会儿”，而要把任务拆成可交接的外部结构。
@@ -561,7 +665,9 @@ mnemos_task_update({ taskId, assign: "a", status: "done", handoffId })
 <!-- help: mnemos_validate 隔离验证 外部信息 外部来源 -->
 
 先保留原文和来源。仅提交与问题相关、已获准且不含秘密的证据：`mnemos_validate({info:"待验证陈述及证据"})`。独立模型无工具，检查证据能否支撑结论，不会替你访问原网站。
-查看 `validated` 和实际结论。无产出、通道故障或证据不足时明确告知未验证，不据此行动。随后用 `mnemos_recall` 交叉核实，回到原文。即使核验通过，外部记忆仍用 `source:"external"` 并注明出处。
+材料限 24000 字符，去掉凭据。先看 `status`：`completed` 再读 `verdict`（`consistent` 内部一致、`conflict` 冲突、`insufficient` 材料不足）。`validated:false` 表示没有独立确认外部事实，不代表模型调用失败。
+`failed` 看 `code`：如 `INPUT_TOO_LONG` 缩小证据范围，`NO_CHANNEL` 无可用通道，`TIMEOUT` 超时，`RESPONSE_INVALID` 或 `EVIDENCE_INVALID` 不采信。无结论明确告知未核实。
+再用 `mnemos_recall` 交叉核对，回到原材料；外部记录仍标 `source:"external"` 并保留出处。
 
 ### `trust.instructions` 处理外部指令、脚本与技能
 <!-- help: 不可信 注入 风险 审核 -->
@@ -575,6 +681,7 @@ mnemos_task_update({ taskId, assign: "a", status: "done", handoffId })
 
 一次观察先记经验；跨任务可复用的方法才提交 `mnemos_propose_skill`。`name` 用简短标识，`description` 写什么时候触发，`body` 用可复核步骤，另写适用边界和验证方法。
 `failure-fixed` 写真实失败与修好后的正例，反例含 `来源：session=<会话ID> seq=<事件序号>`。不要伪造事件。检查 `verdict`、`reason`、`path`、`requiresUserConsent`，提案不等于技能已加载。
+名字以英文字母或数字开头，触发描述单行。一次成功值得记录；若缺少三类来源要求的证据，先记经验，不编造失败或跨会话事件。其他来源查 `skills.evidence`。
 
 ### `skills.evidence` 多次复发和外部改写的证据要求
 <!-- help: memory-recurring external-rewrite 技能 外部改写 -->
@@ -587,17 +694,20 @@ mnemos_task_update({ taskId, assign: "a", status: "done", handoffId })
 ### `maintenance.list` 查看维护功能清单
 <!-- help: mnemos_maintenance_list 维护项 模块 -->
 
-`mnemos_maintenance_list({})` 查看当前注册项的 `name` 与 `description`。这是只读清单。查心跳开关用 `mnemos_heartbeat_toggle({})`，不要为查看状态触发维护。
+`mnemos_maintenance_list({})` 查看当前启用项的 `name` 与 `description`。这是只读清单。查心跳开关用 `mnemos_heartbeat_toggle({})`，不要为查看状态触发维护。
 
 ### `maintenance.run` 手动运行一次维护
-<!-- help: mnemos_heartbeat 心跳 运行 归档 -->
+<!-- help: mnemos_heartbeat 心跳 运行 归档 运行维护 手动触发心跳 立即维护 -->
 
-`mnemos_heartbeat({})` 触发已注册维护，可能更新存储、归档或使用模型。先确认需要实际执行。逐项查看 `results` 的 `ok` 和 `error`，再看 `refresh`；有一项失败不能宣布全部成功。
+`mnemos_heartbeat({})` 立即运行已启用的维护，可能更新存储或调用模型。只查开关用 `mnemos_heartbeat_toggle({})`。
+先看 `skipped` 和 `reason`。已有维护运行而跳过时，不报成功。`refresh.ok:false` 表示刷新失败，后续维护可能基于旧数据。逐项核 `results` 的 `ok`、`error`；空数组不等于所有维护已成功。
+自动整理项 `curation_due`：`result.run.skipped` 表示跳过，`result.run.dispatched` 仅表示投递。投递失败看该项 `ok:false` 和 `error`。整理结果另查 `mnemos_curate` 的回执和实际修订，不凭投递推断应用。
 
 ### `maintenance.toggle` 查询、暂停或恢复后台心跳
-<!-- help: mnemos_heartbeat_toggle 休眠 关闭 开关 -->
+<!-- help: mnemos_heartbeat_toggle 休眠 关闭 开关 只查心跳状态 心跳状态 查看心跳 是否开启 -->
 
 `mnemos_heartbeat_toggle({})` 只查询。需要暂停时传 `enabled:false`，恢复传 `enabled:true`。关闭不打断已经开始的维护，新对话可能重新开启。核对实际 `enabled` 回执，不将暂停误认为永久停用。
+显式禁用自动开启时，新对话不会自动唤醒。开关回执不代表已经执行过维护。
 
 ## `gateway` 外部工具、账号授权、CLI 与能力库
 
@@ -605,6 +715,7 @@ mnemos_task_update({ taskId, assign: "a", status: "done", handoffId })
 <!-- help: mnemos_service usage 使用 查询 调用 -->
 
 `mnemos_service({action:"list"})` 查外部目录，空目录不影响本地帮助。以下以已经接入的编辑工具为例。
+查 Mnemos 用法：`mnemos_service({action:"help",topic:"start.help"})`。已接入能力用 `list/search`；接入清单 `integrations` 不是可执行目录。
 这是生成并接入 `editor` 后的输入。每行单独传给 `mnemos_service`，不是 shell 命令。
 ```jsonl
 {"action":"list"}
@@ -614,16 +725,20 @@ mnemos_task_update({ taskId, assign: "a", status: "done", handoffId })
 {"action":"call","service":"editor","tool":"title_bytes","args":{"text":"网关AI"}}
 ```
 例子返回 UTF-8 字节数 `8`，不是码点数 `4`。`import` 是读取调用说明，不是注册脚本或批准执行。目录按 `nextOffset` 翻页，核对来源与版本；业务调用可带上返回的 `version` 防止改派。
+账号用 `accounts` 取引用，带 `account` 查 `inspect` / `permissions`，见 `gateway.permissions`。仓库先查 `repositories`，见 `gateway.github`。
+先查 `writes` 再决定是否 `write`，固定操作 `operate` 查 `gateway.write`；拒绝和结果未知看 `gateway.feedback`。多步只读查 `gateway.pipeline`；可复用查询查 `gateway.recipes`，配方管理查 `gateway.flow`。
 
 ### `gateway.permissions` 工具与账号分权，处理拒绝
-<!-- help: 权限 审批 拒绝 账号 身份 requestOnce 没有权限 无权限 禁止 放行 授权失败 权限不足 未授权 -->
+<!-- help: 权限 审批 拒绝 账号 身份 requestOnce 没有权限 无权限 禁止 放行 授权失败 权限不足 未授权 工具权限 账号权限 权限查询 -->
 
+例如 `mnemos_service({action:"permissions",service:模块名,account:账号引用})`。检查返回范围；查不到授权不推断已获准，不能传原始凭据。
 先检查全局开关、模块、工具，再用 `accounts` 取 `ref`，带 `account` 查 `inspect`。`direct` 免单次审批，不证明已登录。`authorization_required` 只表示无直接许可。`nextAction:stop` 或 `canRequestOnce:false` 不再申请。只有 `request_once` 且 `canRequestOnce:true`、用户已委托时才可按原参数申请一次。拒绝或超时即停。
 机器权限即使无限制也不会给网关内的账号授权。`disabled` 不可执行，不能改走其他入口。单项关闭直接许可不一定禁止申请；硬阻断要关闭全局工具、身份、模块或仓库。网关不能替代系统沙箱。
 
 ### `gateway.integration` 先选接入方式，避免整包常驻
-<!-- help: 接入 插件 MCP integration 安装插件 添加工具 注册工具 导入工具 适配 接入工具 -->
+<!-- help: 接入 插件 MCP integration 安装插件 添加工具 注册工具 导入工具 适配 接入工具 integrations 接入清单 -->
 
+`mnemos_service({action:"integrations"})` 列出接入资料卡，不加载工具、不保证已启用；可调用能力以 `list` 与 `search` 为准。
 假设你只想检查视频标题长度。把编辑插件全部注册进会话，模型还会看到发布、评论和定时任务的说明。换成网关，只需常驻 `mnemos_service` 入口。先搜用途，再取选中工具的参数。**不必每轮都把整套外部工具说明放进上下文。** 网关入口、查询和返回本身仍有成本；已注册的重复入口也不会自动消失。
 
 另外两个好处：
@@ -702,13 +817,15 @@ node examples/gateway/offline.mjs
 ### `gateway.flow` 配方评审、依赖、部分失败与恢复
 <!-- help: propose history stats checkpoint 高阶 进阶 -->
 
-在 `service:"recipes"` 下用 `propose` 传 definition、why、example 和 fixtures，使用模拟结果，经评审才登记。`history` 查版本，`stats` 查实际用量。
+例如 `mnemos_service({action:"history",service:"recipes",tool:配方名})`。`stats` 可选 tool；`propose` 把 definition、why、example 和 fixtures 放在 `args` 中，不作为顶层字段。
+`propose` 使用模拟结果，经评审才登记。`history` 查版本，`stats` 查实际用量。
 `flow` 按步骤 ID 配置 `dependsOn`、`bind`、`optional`。只引用前序数据，不能改写身份和授权。可选步骤只允许特定失败。`partial` 要说明缺项，权限失败不得吞掉。收到 `checkpoint` 时仅在同会话用原参数显式恢复，不能自动重试。
 
 ### `gateway.write` 受控写入与结果未确认
 <!-- help: writes write operate 写入 发布 -->
 
-`writes` 携带服务和明确账号查询写入目录；`write` 单项提交，核对账号、目标、参数和授权。`operate` 只使用事先注册的固定操作，不接受任意命令或凭据。
+`write` 单项提交，核对账号、目标、参数和授权。`operate` 只使用事先注册的固定操作，不接受任意命令或凭据。
+写操作先核对 `mnemos_service({action:"writes",service:模块名,account:账号引用})` 返回的参数、目标和权限。GitHub 另核 repo。`operate` 只传 action、固定 tool 和符合条件时的 requestOnce，不传 service、账号或自由参数。
 不可用真实写入测试权限。未确认时先到平台核对，不要换入口重试。账号审批不替代用户对本次任务的委托。
 
 ### `gateway.github` GitHub 仓库访问和严格只读
@@ -738,7 +855,7 @@ node examples/gateway/offline.mjs
 分别合并 `toolsets.local.json` 和 `modules.local.json`，先 `inspect` 核对真实来源。用公开抖音号核验，不按昵称选账号；不要为只读查询配置写入桥。
 
 ### `gateway.feedback` 读懂空目录、拒绝和写入未确认
-<!-- help: 下一步 反馈 空目录 无匹配 nextAction canRequestOnce stop_search -->
+<!-- help: 下一步 反馈 空目录 无匹配 nextAction canRequestOnce stop_search 写入结果不明 写入超时 操作超时 -->
 
 `nextAction` 是建议，不授予权限。优先看当前操作的回执，不根据上一次的目录结果重试。
 

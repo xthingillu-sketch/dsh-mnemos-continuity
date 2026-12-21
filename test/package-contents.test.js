@@ -10,6 +10,16 @@ test('npm distribution contains runtime sources and installation scripts only in
   for (const removed of ['src/compaction-snapshot.js','src/snapshot-registration.js']) assert.ok(!files.has(removed),`retired module shipped: ${removed}`)
   assert.ok(files.has('src/session-event.js'))
   const scripts = ['constitution-path', 'default-constitution', 'init-constitution', 'update-constitution'].map(n => `scripts/${n}.mjs`)
+  scripts.push('scripts/memory-integrity-check.mjs')
+  for (const file of ['src/pointer-store.js', 'src/pointer-ref.js', 'docs/pointers.md']) {
+    assert.ok(files.has(file), `missing Ref support: ${file}`)
+  }
+  assert.ok(files.has('docs/maps.md'), 'missing map upgrade and rollback guide')
+  for (const f of ['src/task-log.js','docs/task-logs.md']) assert.ok(files.has(f), `missing task log support: ${f}`)
+  for (const f of ['src/attachment.js','src/attachment-journal.js','docs/attachments.md']) {
+    assert.ok(files.has(f), `missing recoverable write support: ${f}`)
+  }
+  assert.deepEqual([...files].filter(f => /[.]sqlite(?:$|[-.])/i.test(f)), [])
   const sources = readdirSync('src').filter(n => n.endsWith('.js')).map(n => `src/${n}`)
   const required = ['package.json', manifest.main.slice(2), manifest.dsh.bundle.patch.slice(2), 'INSTALL.md', 'VERSION.md', ...scripts, ...sources,'docs/gateway-bilibili.md','docs/gateway-douyin.md','docs/gateway-github.md','docs/service-gateway.md']
   assert.deepEqual([...files].filter(x=>/^(capabilities|test)\/|[.]local[./]|(^|\/)\.env/.test(x)),[])
@@ -25,6 +35,17 @@ test('npm distribution contains runtime sources and installation scripts only in
   assert.ok(!files.has('bilibili.local.json'), 'machine binding must stay local')
   assert.ok(files.has('client.js'))
   assert.equal(pack.version, manifest.version)
+})
+
+test('the main command runs every Ref, Map, Log and attachment suite without packaging test fixtures', () => {
+  const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'))
+  for (const [prefix,script] of [['pointer','test:refs'], ['map','test:maps'], ['log','test:logs'], ['attach','test:attach']]) {
+    const suites = readdirSync('test').filter(n => n.startsWith(prefix+'-') && n.endsWith('.test.js')).map(n => `test/${n}`).sort()
+    for (const kind of ['host','races']) assert.ok(suites.includes(`test/${prefix}-${kind}.test.js`))
+    assert.ok(scripts.test.split(' && ').includes('npm run '+script))
+    assert.deepEqual(scripts[script].split(' ').slice(0,2), ['node','--test'])
+    assert.deepEqual(scripts[script].split(' ').slice(2).sort(),suites)
+  }
 })
 
 test('candidate metadata matches the target host and public guides', () => {

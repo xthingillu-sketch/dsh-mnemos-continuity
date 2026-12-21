@@ -21,17 +21,18 @@ const text = (s,n=240) => typeof s === 'string' && s.trim() && s.length <= n && 
 const fail = code => ({ok:false,code})
 const actions = {stats:['service','tool'],propose:['service','args'],history:['service','tool'],integrations:[],list:[],search:['account','query','service','services'],inspect:['account','service'],import:['account','service','tools'],accounts:['service'],status:['service','account'],permissions:['service','account'],call:['checkpoint','requestOnce','account','service','tool','args','version']}
 export const serviceParameters = {type:'object',additionalProperties:false,required:['action'],properties:{
-  requestOnce:{type:'boolean',description:'仅 call、write 或 operate：需要审批时申请本次调用，不修改默认权限。'},
-  action:{type:'string',enum:[...Object.keys(actions),'operate','pipeline','writes','write','repositories','help']},repo:{type:'string'},service:{type:'string'},tool:{type:'string'},
-  topic:{type:'string',description:'help：分类、条目 ID 或完整工具名；配合 query 可限定分类检索。'},
+  requestOnce:{type:'boolean',description:'仅 call/write/operate。已获委托且 nextAction=request_once、canRequestOnce=true 才可按原参数申请一次。'},
+  action:{type:'string',enum:[...Object.keys(actions),'operate','pipeline','writes','write','repositories','help'],description:'help 查用法；list/search 找能力，integrations 看接入清单；import 看参数，call 只读；写先查 writes。配方 status/propose/history/stats 见 gateway.flow。'},
+  repo:{type:'string',description:'GitHub 先查 repositories，再填写获准仓库。'},service:{type:'string',description:'使用目录返回的服务标识。'},tool:{type:'string',description:'call/write 的单个工具名或 operate 的固定操作名；import 用 tools。'},
+  topic:{type:'string',description:'help：分类可配 query；精确条目或完整 mnemos_ 工具名直读 result.text，不传 query/offset。'},
   checkpoint:{type:'string',description:'仅 recipes.call：带原参数显式恢复，失效不会自动重跑。'},
-  steps:{type:'array',minItems:1,maxItems:12,items:{type:'object',required:['id','service','tool'],additionalProperties:false,properties:{
+  steps:{type:'array',description:'仅 pipeline：1–12 个只读步骤，id 唯一，首错停止。',items:{type:'object',required:['id','service','tool'],additionalProperties:false,properties:{
     id:{type:'string'},service:{type:'string'},tool:{type:'string'},account:{type:'string'},version:{type:'string'},requestOnce:{type:'boolean'},args:{type:'object',properties:{},additionalProperties:true}
   }}},
-  account:{type:'string',description:'仅填 accounts 返回的引用，不传原始凭据。省略使用已配置默认引用。'},
+  account:{type:'string',description:'仅填 accounts 返回的引用，不传原始凭据。需账号的操作先核对引用、目标和权限。'},
   services:{type:'array',items:{type:'string'},description:'search 限定多个模块，与 service 互斥'},
-  query:{type:'string'},tools:{type:'array',items:{type:'string'},description:'import 省略名单时展开整个模块'},
-  args:{type:'object',additionalProperties:true,properties:{}},version:{type:'string'},offset:{type:'integer'},
+  query:{type:'string',description:'help 按短词查手册，search 按用途查服务。'},tools:{type:'array',items:{type:'string'},description:'import 填所需工具名数组，省略会展开整个模块。'},
+  args:{type:'object',additionalProperties:true,properties:{},description:'按 import / writes 的工具定义填业务参数；配方 propose 在此传提案。'},version:{type:'string',description:'可用目录返回的版本防止改派。'},offset:{type:'integer',description:'目录续页用 nextOffset。'},
 }}
 
 // Owner declarations only. No adapter path, package, URL or command comes from a call.

@@ -25,6 +25,7 @@ import { SOURCE_REF_FORMAT_HINT } from './skill-source-ref.js'
 export const PROPOSE_SKILL_DESCRIPTION =
   '把一条可复用的做法沉淀成任务型技能。何时该用（由你判断，不必先犯错）：' +
   '① 成功路径上的新做法，且换一个任务还会用到；② 少量失败换来的经验；' +
+  '首次成功但缺少下述三类证据时先记经验，不编反例。证据要求见 skills.evidence。' +
   '③ 同一类问题在记忆里反复出现（origin=memory-recurring：≥3 个真实事件、跨 2 个会话）；' +
   '④ 外部技能改写（origin=external-rewrite：自己搜到或用户提供；保留需用户同意）。' +
   'F-8 的「失败→修好」提示只是其中一种典型时机，不是唯一入口。' +

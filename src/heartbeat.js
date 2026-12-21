@@ -14,7 +14,10 @@ export function makeHeartbeatReporter(write) {
   return (result) => {
     if (!result || result.skipped) return
     report('refresh', result.refresh?.ok === false)
-    for (const item of result.results || []) report(item.name, item.ok === false)
+    for (const item of result.results || []) {
+      if (item.name === 'curation_due' && item.ok && !item.result?.run?.dispatched) continue
+      report(item.name, item.ok === false)
+    }
   }
 }
 
@@ -57,7 +60,10 @@ export function createHeartbeat() {
           if (!task.enabled()) continue
           try {
             const result = await task.run(store)
-            results.push({ name, ok: true, result })
+            const dispatch = name === 'curation_due' && result?.run
+            if (dispatch && dispatch.ok === false && !dispatch.skipped) {
+              results.push({name,ok:false,error:dispatch.reason || '整理投递失败',result})
+            } else results.push({ name, ok: true, result })
           } catch (e) {
             results.push({ name, ok: false, error: String((e && e.message) || e) })
           }

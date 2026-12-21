@@ -30,9 +30,67 @@ const str = () => ({ type: 'string' })
 const num = () => ({ type: 'number' })
 const bool = () => ({ type: 'boolean' })
 const arr = (items) => (items ? { type: 'array', items } : { type: 'array' })
+const literal = (value) => ({ type: typeof value, const: value })
+
+const collectionItem = {
+  type: 'object', required: ['key', 'keyRev', 'rev'],
+  properties: { key: str(), keyRev: num(), rev: num(), targetId: str(), source: str(), summary: str(), code: str() },
+}
+const historyItem = {
+  type: 'object', required: ['rev', 'action', 'time', 'actorSessionId', 'opId'],
+  properties: {
+    rev: num(), action: str(), time: num(), actorSessionId: str(), opId: str(),
+    reason: str(), targetId: str(), code: str(), key: str(), keyRev: num(),
+  },
+}
+const logItemFields = { seq: num(), rev: num(), actorSessionId: str(), time: num(), replyTo: num() }
+const logItemRequired = ['seq', 'rev', 'actorSessionId', 'time']
+const logItems = [
+  {
+    type: 'object', required: [...logItemRequired, 'targetId'],
+    properties: { ...logItemFields, targetId: str(), source: str(), summary: str() },
+  },
+  {
+    type: 'object', required: [...logItemRequired, 'code'],
+    properties: { ...logItemFields, code: str() },
+  },
+]
+const logFields = { closed: bool(), throughSeq: num() }
+const discussionReceipt = {
+  type: 'object', required: ['id', 'pointerId', 'rev', 'throughSeq', 'closed'],
+  properties: { id: str(), pointerId: str(), rev: num(), throughSeq: num(), closed: literal(true) },
+}
+const collectionFields = {
+  kind: literal('collection'), pointerId: str(), rev: num(), mode: str(),
+  hasMore: bool(), truncated: bool(), nextCursor: str(),
+}
+
+const attachmentWrite = { ok: literal(true), pointerId: str(), opId: str(), rev: num(), targetId: str() }
+const attachmentReceipt = (extra = {}, optional = {}) => ({
+  type: 'object', required: [...Object.keys(attachmentWrite), ...Object.keys(extra)],
+  properties: { ...attachmentWrite, ...extra, ...optional },
+})
+const attachmentResult = {
+  oneOf: [
+    attachmentReceipt({}, { previousTarget: str() }),
+    attachmentReceipt({ key: str(), keyRev: num() }, { previousTarget: str() }),
+    attachmentReceipt({ seq: num() }, { replyTo: num() }),
+  ],
+}
+const rememberLegacy = {
+  type: 'object',
+  required: ['id', 'summary'],
+  properties: {
+    id: str(), summary: str(), tags: arr(str()), layer: str(), salience: str(),
+    superseded: arr(), possibleSupersedes: arr(), dormantUnscoped: bool(), scope: str(),
+    category: str(), identityStatus: str(), occurredAt: num(),
+    // ★ 写入即校验：自传体回执必须带"会不会被注入"（injected/reason/预算实数）
+    inject: { type: 'object', additionalProperties: true },
+  },
+}
 
 /**
- * 工具名 → 返回值规格。**所有** 13 个工具都在这里，一个都不能少
+ * 工具名 → 返回值规格。**所有**工具都在这里，一个都不能少
  * （少一个 = 该工具的形状没人管；有单测断言"注册的工具名集合 == 本表的键集合"）。
  *
  * `additionalProperties`：对象默认 false（未声明的字段即缺陷）。
@@ -40,15 +98,24 @@ const arr = (items) => (items ? { type: 'array', items } : { type: 'array' })
  */
 export const TOOL_OUTPUT_SPECS = {
   mnemos_remember: {
-    type: 'object',
-    required: ['id', 'summary'],
-    properties: {
-      id: str(), summary: str(), tags: arr({ type: 'string' }), layer: str(), salience: str(),
-      superseded: arr(), possibleSupersedes: arr(), dormantUnscoped: bool(), scope: str(),
-      category: str(), identityStatus: str(), occurredAt: num(),
-      // ★ 写入即校验：自传体回执必须带"会不会被注入"（injected/reason/预算实数）
-      inject: { type: 'object', additionalProperties: true },
-    },
+    oneOf: [
+      rememberLegacy,
+      {
+        type: 'object', required: ['ok', 'id', 'summary', 'memoryId', 'attachmentPending', 'attachment'],
+        properties: {
+          ok: literal(true), id: str(), summary: str(), memoryId: str(), attachmentPending: literal(false),
+          attachment: attachmentResult,
+        },
+      },
+      {
+        type: 'object', required: ['ok', 'code', 'attachmentPending'],
+        properties: { ok: literal(false), code: str(), attachmentPending: literal(false) },
+      },
+      {
+        type: 'object', required: ['ok', 'code', 'attachmentPending', 'memoryId', 'memorySaved'],
+        properties: { ok: literal(false), code: str(), attachmentPending: literal(true), memoryId: str(), memorySaved: bool() },
+      },
+    ],
   },
   mnemos_recall: {
     type: 'array',
@@ -73,12 +140,12 @@ export const TOOL_OUTPUT_SPECS = {
   mnemos_validate: {
     type: 'object',
     required: ['validated'],
-    properties: { validated: bool(), summary: str() },
+    properties: { validated: bool(), summary: str(), status: str(), verdict: str(), code: str() },
   },
   mnemos_curate: {
     type: 'object',
     required: ['ok'],
-    properties: { ok: bool(), action: str(), proposalId: str(), summary: str(), reason: str(), applied: bool(), revisionId: str() },
+    properties: { ok: bool(), code: str(), action: str(), proposalId: str(), summary: str(), reason: str(), applied: bool(), revisionId: str() },
   },
   mnemos_constitution: { type: 'string' },
   mnemos_delete: {
@@ -114,6 +181,25 @@ export const TOOL_OUTPUT_SPECS = {
     properties: {
       found: bool(), id: str(), summary: str(), tags: arr({ type: 'string' }), layer: str(),
       salience: str(), source: str(), detail: str(), dormIn: arr({ type: 'string' }), supersededBy: str(),
+      code: str(), currentRev: num(), currentKeyRev: num(),
+      // UUID reads also pass through persisted kinds such as task-handoff.
+      ...collectionFields, kind: str(), ...logFields, items: arr({ oneOf: [collectionItem, ...logItems] }),
+      resolution: {
+        type: 'object', required: ['pointerId', 'rev', 'mode', 'targetId'],
+        properties: { pointerId: str(), rev: num(), mode: str(), targetId: str(), key: str(), keyRev: num(), seq: num() },
+      },
+    },
+  },
+  mnemos_pointer: {
+    type: 'object',
+    required: ['ok'],
+    properties: {
+      ok: bool(), code: str(), currentRev: num(), currentKeyRev: num(),
+      ...collectionFields,
+      ...logFields, seq: num(), replyTo: num(),
+      type: { oneOf: [literal('map'), literal('log')] }, key: str(), keyRev: num(),
+      targetId: str(), previousTarget: str(), opId: str(),
+      items: arr({ oneOf: [historyItem, collectionItem, ...logItems] }),
     },
   },
   mnemos_consolidate: {
@@ -130,7 +216,7 @@ export const TOOL_OUTPUT_SPECS = {
     type: 'object',
     required: ['ranAt', 'results'],
     properties: {
-      ranAt: num(),
+      ranAt: num(), skipped: bool(), reason: str(),
       results: arr({
         type: 'object',
         required: ['name', 'ok'],
@@ -209,7 +295,7 @@ export const TOOL_OUTPUT_SPECS = {
     type: 'object',
     required: ['ok'],
     properties: {
-      ok: bool(), reason: str(), taskId: str(), graphId: str(), longTermId: str(),
+      ok: bool(), reason: str(), code: str(), taskId: str(), graphId: str(), longTermId: str(), discussion: discussionReceipt,
       rolled: arr({ type: 'object', properties: { assign: str(), status: str(), handoffId: str(), note: str() } }),
       missing: arr({ type: 'object', properties: { id: str(), task: str(), status: str() } }),
       unlabeledHandoffs: arr({ type: 'object', properties: { id: str(), handoffId: str() } }),
@@ -256,8 +342,10 @@ export function buildOutputSchema(name) {
 }
 
 function toJsonSchema(spec) {
+  if (spec?.oneOf) return { oneOf: spec.oneOf.map(toJsonSchema) }
   if (!spec || typeof spec.type !== 'string') return {} // 空规格 = 任意值（如 heartbeat 每个 result 的内容）
   const out = { type: spec.type }
+  if (Object.hasOwn(spec, 'const')) out.const = spec.const
   if (spec.type === 'object') {
     out.additionalProperties = spec.additionalProperties === true
     if (spec.properties) {
@@ -273,6 +361,25 @@ function toJsonSchema(spec) {
 const typeName = (v) => (v === null ? 'null' : Array.isArray(v) ? '数组' : typeof v)
 
 function checkValue(spec, v, at, errors) {
+  if (spec.oneOf) {
+    let matches = 0, closest
+    for (const branch of spec.oneOf) {
+      const branchErrors = []
+      checkValue(branch, v, at, branchErrors)
+      if (!branchErrors.length) matches++
+      else if (!closest || branchErrors.length < closest.length) closest = branchErrors
+    }
+    if (matches !== 1) {
+      errors.push(`${at}: 必须且只匹配一个返回形状`)
+      // Retain field paths for legacy object diagnostics. Never print values.
+      if (!matches && closest) errors.push(...closest)
+    }
+    return
+  }
+  if (Object.hasOwn(spec, 'const') && v !== spec.const) {
+    errors.push(`${at}: 不符合固定字段值`)
+    return
+  }
   switch (spec.type) {
     case 'string':
       if (typeof v !== 'string') errors.push(`${at}: 应为字符串，实际 ${typeName(v)}`)

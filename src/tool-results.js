@@ -77,20 +77,39 @@ export function rememberResult(rec, extra = {}) {
   return out
 }
 
+/** Only the coordinator may confirm a save or disclose a pending memory ID. */
+export function rememberAttachmentResult(result) {
+  if (result.ok === true) {
+    return {
+      ok: true, id: result.id, summary: result.summary, memoryId: result.memoryId, attachmentPending: false,
+      attachment: projectOwnDefined(result.attachment, [
+        'ok', 'pointerId', 'opId', 'rev', 'targetId', 'previousTarget', 'key', 'keyRev', 'seq', 'replyTo',
+      ]),
+    }
+  }
+  if (result.attachmentPending === true) {
+    return { ok: false, code: result.code, attachmentPending: true, memoryId: result.memoryId, memorySaved: result.memorySaved }
+  }
+  return { ok: false, code: result.code, attachmentPending: false }
+}
+
 /** mnemos_recall：数组（两段式第一段）。非数组一律折成空数组 —— 形状必须可判定。 */
 export function recallResult(list) {
   return Array.isArray(list) ? list : []
 }
 
-/** mnemos_validate：两个字段都强制成声明的类型（summary 缺失时给空串而不是 null）。 */
-export function validateResult(validated, summary) {
-  return { validated: !!validated, summary: String(summary ?? '') }
+/** Keep the historical truth flag separate from the result of assessing supplied evidence. */
+export function validateResult(validated, summary, assessment = {}) {
+  const out = { validated: validated === true, summary: String(summary ?? '') }
+  for (const key of ['status', 'verdict', 'code']) if (typeof assessment[key] === 'string') out[key] = assessment[key]
+  return out
 }
 
-/** mnemos_curate：独立子会话只产出提案，不直接应用变更。 */
+/** Proposal creation and successful application are separate outcomes. */
 export function curationResult(v) {
   const x = v && typeof v === 'object' ? v : {}
   const out = { ok: x.ok === true }
+  if (typeof x.code === 'string') out.code = x.code
   if (typeof x.action === 'string') out.action = x.action
   if (typeof x.proposalId === 'string') out.proposalId = x.proposalId
   if (typeof x.summary === 'string') out.summary = x.summary
@@ -127,9 +146,88 @@ export function dormantResult(done, unmarked = false) {
  * `store.open(id)` 查不到就返回 null，而声明是 `{type:'object'}` → 宿主报
  * "value must be an object"。改成 `{found:false}`：形状永远可判定，渲染据此回一句"未找到"。
  */
-export function openResult(rec) {
+export function openResult(rec, resolution) {
   if (!rec || typeof rec !== 'object') return { found: false }
-  return { found: true, ...rec }
+  const value = { found: true, ...rec }
+  if (resolution) {
+    const { pointerId, rev, mode, targetId, key, keyRev, seq } = resolution
+    value.resolution = { pointerId, rev, mode, targetId }
+    if (key !== undefined) value.resolution.key = key
+    if (keyRev !== undefined) value.resolution.keyRev = keyRev
+    if (seq !== undefined) value.resolution.seq = seq
+  }
+  return value
+}
+
+export function pointerOpenFailureResult(code, currentRev, currentKeyRev) {
+  const value = { found: false, code: typeof code === 'string' ? code : 'STORE_UNAVAILABLE' }
+  if (code !== 'UNAVAILABLE') {
+    if (Number.isSafeInteger(currentRev) && currentRev > 0) value.currentRev = currentRev
+    if (Number.isSafeInteger(currentKeyRev) && currentKeyRev >= 0) value.currentKeyRev = currentKeyRev
+  }
+  return value
+}
+
+export function pointerFailureResult(code, currentRev, currentKeyRev) {
+  const { found, ...failure } = pointerOpenFailureResult(code, currentRev, currentKeyRev)
+  return { ok: false, ...failure }
+}
+
+function projectOwnDefined(value, keys) {
+  const out = {}
+  for (const key of keys) if (Object.hasOwn(value, key) && value[key] != null) out[key] = value[key]
+  return out
+}
+
+function collectionPage(result) {
+  const { pointerId, rev, mode, items, hasMore, truncated } = result
+  const page = {
+    kind: 'collection', pointerId, rev, mode, hasMore, truncated,
+    items: items.map((item) => projectOwnDefined(item, item.code
+      ? ['key', 'keyRev', 'rev', 'code']
+      : ['key', 'keyRev', 'rev', 'targetId', 'source', 'summary'])),
+  }
+  if (hasMore && result.nextCursor !== undefined) page.nextCursor = result.nextCursor
+  return page
+}
+
+export function pointerCollectionOpenResult(result) {
+  return { found: true, ...collectionPage(result) }
+}
+
+function taskLogPage(result) {
+  const { pointerId, rev, throughSeq, closed, mode, items, hasMore, truncated } = result
+  const visible = ['seq', 'rev', 'actorSessionId', 'time', 'replyTo']
+  const page = {
+    kind: 'collection', type: 'log', pointerId, rev, throughSeq, closed, mode, hasMore, truncated,
+    items: items.map((item) => projectOwnDefined(item, item.code
+      ? [...visible, 'code']
+      : [...visible, 'targetId', 'source', 'summary'])),
+  }
+  if (hasMore && result.nextCursor !== undefined) page.nextCursor = result.nextCursor
+  return page
+}
+
+export function taskLogCollectionOpenResult(result) {
+  return { found: true, ...taskLogPage(result) }
+}
+
+export function taskLogResult(result) {
+  if (result?.ok !== true) return pointerFailureResult(result?.code, result?.currentRev)
+  if (result.kind === 'collection') return { ok: true, ...taskLogPage(result) }
+  return { ok: true, ...projectOwnDefined(result, [
+    'pointerId', 'rev', 'throughSeq', 'closed', 'seq', 'targetId', 'opId', 'type', 'replyTo',
+  ]) }
+}
+
+export function pointerResult(result) {
+  if (result?.ok !== true) return pointerFailureResult(result?.code, result?.currentRev, result?.currentKeyRev)
+  if (result.kind === 'collection') return { ok: true, ...collectionPage(result) }
+  const value = { ok: true, ...projectOwnDefined(result, ['pointerId', 'rev', 'targetId', 'previousTarget', 'opId', 'type', 'key', 'keyRev']) }
+  if (result.items !== undefined) value.items = result.items.map((item) => projectOwnDefined(item, [
+    'rev', 'action', 'time', 'actorSessionId', 'opId', 'reason', 'targetId', 'code', 'key', 'keyRev',
+  ]))
+  return value
 }
 
 /**
@@ -158,6 +256,8 @@ export function heartbeatResult(run) {
     ranAt: Number.isFinite(r.ranAt) ? r.ranAt : Date.now(),
     results: Array.isArray(r.results) ? r.results : [],
   }
+  if (typeof r.skipped === 'boolean') out.skipped = r.skipped
+  if (typeof r.reason === 'string') out.reason = r.reason
   // ★ V6-01：心跳先刷新的回执（缺省不写，保持旧形状对老调用方兼容）
   if (r.refresh && typeof r.refresh === 'object') {
     const f = r.refresh
@@ -270,6 +370,10 @@ export function taskCloseResult(r) {
   const v = r && typeof r === 'object' ? r : {}
   const out = { ok: v.ok === true }
   if (typeof v.reason === 'string') out.reason = v.reason
+  if (typeof v.code === 'string') out.code = v.code
+  if (out.ok && v.discussion?.closed === true) {
+    out.discussion = projectOwnDefined(v.discussion, ['id', 'pointerId', 'rev', 'throughSeq', 'closed'])
+  }
   if (typeof v.taskId === 'string') out.taskId = v.taskId
   if (typeof v.graphId === 'string') out.graphId = v.graphId
   if (typeof v.longTermId === 'string') out.longTermId = v.longTermId

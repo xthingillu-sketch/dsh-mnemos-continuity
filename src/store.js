@@ -3,13 +3,17 @@
  * 记忆是外部存储，不是上下文。
  */
 import { randomUUID } from 'node:crypto'
-import { promises as fs } from 'node:fs'
+import { lstatSync, promises as fs, statSync } from 'node:fs'
 import path from 'node:path'
 import { findSecrets, describeHits } from './secret-patterns.js'
 import { defaultDataFile } from './paths.js'
 import { searchMemories, searchAssociative, collectAssociativeSentences } from './fansearch.js'
+import { PointerStore } from './pointer-store.js'
 import {
-  acquireLock, releaseLock, mergeMemories, atomicWriteFile,
+  taskEvidenceRef, makeTaskEvidence, taskEvidenceState, evidenceTargetVersion, taskEvidenceKey, taskFixedTargetIds,
+} from './pointer-evidence.js'
+import {
+  acquireLock, assertLockHeld, releaseLock, mergeMemories, atomicWriteFile,
   readTombstones, mergeTombstones, capTombstones, writeTombstones,
   tombstonePathFor, lockPathFor, MAX_TOMBSTONES,
   DEFAULT_STALE_MS, DEFAULT_RETRIES, DEFAULT_BACKOFF_MS,
@@ -23,6 +27,12 @@ const ARCHIVE_LIKE_TAGS = 200
 export const LAYERS = ['short', 'hot', 'cold', 'permanent']
 export const SOURCES = ['internal', 'external', 'deprecated', 'dormant', 'validation', 'autobiography']
 export const SALIENCES = ['low', 'normal', 'high']
+
+const evidenceFailure = code => ({ ok: false, reason: `固定证据不可用：${code}` })
+const hasEvidenceInput = input => Object.hasOwn(input || {}, 'evidence') || Object.hasOwn(input || {}, 'evidenceSource')
+const discussionFailure = (code = 'STORE_UNAVAILABLE') => ({ ok: false, code, reason: `讨论区封写或归档未确认：${code}` })
+const memoryBusy = () => Object.assign(new Error('MEMORY_BUSY: memory has an active writer'), { code: 'MEMORY_BUSY' })
+const attachmentError = code => Object.assign(new Error(code), { code })
 
 /* ───────── V6-29：自传体五类 / 身份两段（草案落地的第一切片） ───────── */
 
@@ -77,7 +87,9 @@ export function identityKindOf(m) {
 }
 
 /** 某层的默认预算。 */
-export function identityBudgetOf(kind) {
+export function identityBudgetOf(kind, config) {
+  const value = config?.[identityBudgetConfigKey(kind)]
+  if (Number.isSafeInteger(value) && value > 0) return value
   return kind === IDENTITY_KIND_PORTRAIT ? DEFAULT_IDENTITY_PORTRAIT_BUDGET : DEFAULT_IDENTITY_RULE_BUDGET
 }
 
@@ -145,6 +157,53 @@ export function isIdentityCandidate(m) {
 export function isIdentityPointer(m) {
   return m && m.source === 'autobiography' && autobiographyCategoryOf(m) === 'identity' &&
     (m.tags || []).includes('identity-pointer')
+}
+
+// Same checks before persistence and immediately before applying to the current store view.
+export function eligibleForCuration(m, action) {
+  return m.source === 'autobiography' && !m.supersededBy && autobiographyCategoryOf(m) === action &&
+    m.identityStatus !== 'archived' && (action === 'identity' || m.identityStatus !== 'candidate') && !isIdentityPointer(m)
+}
+
+export function checkCurationOperations(data, records, action) {
+  const bad = (code = 'CURATION_SHAPE_INVALID') => { throw new Error(code) }
+  const keys = ['keep', 'remove', 'add', 'replace', 'merge']
+  const object = v => v && typeof v === 'object' && !Array.isArray(v)
+  const text = value => typeof value === 'string' && !!value.trim()
+  if (!object(data) || data.action !== action || !keys.some(k => Object.hasOwn(data, k))) bad()
+  if (Object.keys(data).some(k => k !== 'action' && !keys.includes(k))) bad()
+  const allowed = new Map(records.map(m => [m.id, m]))
+  const touched = new Set()
+  const claim = id => {
+    if (!text(id)) bad()
+    if (!allowed.has(id)) bad('CURATION_REFERENCES_INVALID')
+    if (allowed.get(id).identityStatus === 'candidate') bad('CURATION_CANDIDATE_TARGET')
+    if (touched.has(id)) bad('CURATION_TARGET_OVERLAP')
+    touched.add(id)
+  }
+  for (const key of keys) {
+    if (!Object.hasOwn(data, key)) continue
+    if (!Array.isArray(data[key])) bad()
+    for (const entry of data[key]) {
+      if (key === 'keep' || key === 'remove') { claim(entry); continue }
+      if (!object(entry)) bad()
+      if (key === 'replace') claim(entry.id)
+      if (key === 'merge') {
+        if (!Array.isArray(entry.from) || !entry.from.length) bad()
+        entry.from.forEach(claim)
+      }
+      if (!text(entry.summary) || (entry.why !== undefined && !text(entry.why))) bad()
+      if (entry.kind !== undefined && (action !== 'identity' || !['portrait','rule'].includes(entry.kind))) bad()
+      const fields = ['summary','why','evidenceIds','kind']
+      if (key === 'replace') fields.push('id')
+      if (key === 'merge') fields.push('from')
+      if (Object.keys(entry).some(k => !fields.includes(k))) bad()
+      if (entry.evidenceIds !== undefined) {
+        if (!Array.isArray(entry.evidenceIds) || !entry.evidenceIds.every(text)) bad()
+        if (entry.evidenceIds.some(id => !allowed.has(id))) bad('CURATION_EVIDENCE_INVALID')
+      }
+    }
+  }
 }
 
 /** 任务图的标签前缀（`task:<taskId>`）。**与归档闸门共用这一处**，别在别处硬编码字符串。 */
@@ -424,6 +483,56 @@ const RETRYABLE_READ_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
 const READ_RETRY_MS = [5, 15, 40]
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms))
 
+const ATTACHMENT_FIELDS = new Set(['content', 'summary', 'source', 'salience', 'tags', 'taskId'])
+const ATTACHMENT_SOURCES = new Set(['internal', 'external', 'validation'])
+const ATTACHMENT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const ATTACHMENT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
+// An ENOENT directory entry is absent; a dangling symlink is not. Include
+// inode and change time so a same-sized replacement cannot satisfy the fence.
+function attachmentStamp(file) {
+  const st = lstatSync(file, { bigint: true, throwIfNoEntry: false })
+  if (!st) return null
+  if (!st.isFile()) throw attachmentError('STORE_UNAVAILABLE')
+  return { stamp: `${st.dev}:${st.ino}:${st.ctimeNs}:${st.mtimeNs}:${st.size}`, sig: `${st.mtimeNs}:${st.size}` }
+}
+
+async function readAttachmentText(file, info) {
+  if (!info) return null
+  for (let attempt = 0; ; attempt++) {
+    try { return ATTACHMENT_UTF8.decode(await fs.readFile(file)) } catch (error) {
+      if (!RETRYABLE_READ_CODES.has(error?.code) || attempt === READ_RETRY_MS.length) throw error
+      await sleepMs(READ_RETRY_MS[attempt])
+    }
+  }
+}
+
+function validateAttachmentRecord(fields, id, sessionId, createdAt) {
+  const plain = fields && (Object.getPrototypeOf(fields) === Object.prototype || Object.getPrototypeOf(fields) === null)
+  if (!plain || Reflect.ownKeys(fields).some(key => !ATTACHMENT_FIELDS.has(key)) ||
+      !Object.hasOwn(fields, 'summary') || typeof fields.summary !== 'string' ||
+      !Object.hasOwn(fields, 'content') || typeof fields.content !== 'string' ||
+      (fields.source !== undefined && !ATTACHMENT_SOURCES.has(fields.source)) ||
+      (fields.salience !== undefined && !SALIENCES.includes(fields.salience)) ||
+      (fields.tags !== undefined && (!Array.isArray(fields.tags) || [...fields.tags].some(tag => typeof tag !== 'string'))) ||
+      (fields.taskId !== undefined && (typeof fields.taskId !== 'string' || !fields.taskId)) ||
+      typeof id !== 'string' || id.length !== 36 || !ATTACHMENT_UUID.test(id) ||
+      typeof sessionId !== 'string' || !sessionId || !Number.isSafeInteger(createdAt) || createdAt < 0) {
+    throw attachmentError('INVALID_ARGS')
+  }
+}
+
+function freezeAttachmentRecord(record) {
+  // JSON has no cycles, but existing payload depth is not trusted.
+  const pending = [record]
+  while (pending.length) {
+    const current = pending.pop()
+    Object.freeze(current)
+    for (const value of Object.values(current)) if (value && typeof value === 'object') pending.push(value)
+  }
+  return record
+}
+
 export class MemoryStore {
   /**
    * @param {string} dataFile memory.json 路径
@@ -439,13 +548,17 @@ export class MemoryStore {
     lockStaleMs = DEFAULT_STALE_MS,
     lockRetries = DEFAULT_RETRIES,
     lockBackoffMs = DEFAULT_BACKOFF_MS,
+    identityConfig = null,
     maxTombstones = MAX_TOMBSTONES,
   } = {}) {
+    // Keep the per-profile live getters, not a startup snapshot.
+    this.identityConfig = identityConfig
     this.dataFile = dataFile || defaultDataFile()
     this.memories = new Map()
     this.loaded = false   // ★ 是否已成功 load 完成（见 ensureLoaded）
     this.loading = null   // 进行中的 load promise（并发只跑一次）
     this.saveChain = Promise.resolve()  // ★ 写入串行化链（见 save）
+    this.editBatch = 0
     // ★ 跨进程写保护（见 store-lock.js）
     this.onWarn = typeof onWarn === 'function' ? onWarn : () => {}
     this.lockStaleMs = lockStaleMs
@@ -509,10 +622,10 @@ export class MemoryStore {
    * 与"记下来的签名"会错位，下一次刷新就会拿一个更新的签名去跳过本应发生的读取。
    * 返回 { sig, arr }；文件不存在 → { sig:'absent', arr: [] }。
    */
-  async _readMemorySnapshot() {
+  async _readMemorySnapshot(signature = () => this._statSig()) {
     let lastErr = null
     for (let round = 0; round < 3; round++) {
-      const sig = await this._statSig()
+      const sig = await signature()
       if (sig === 'absent') return { sig, arr: [] }
       let raw = null
       for (let attempt = 0; attempt <= READ_RETRY_MS.length; attempt++) {
@@ -528,7 +641,7 @@ export class MemoryStore {
         }
       }
       if (lastErr) throw lastErr
-      const after = await this._statSig()
+      const after = await signature()
       if (after !== sig) continue // 读的期间被改过 → 重来一轮
       const arr = JSON.parse(raw)
       if (!Array.isArray(arr)) throw new Error('mnemos: memory file is not an array')
@@ -649,9 +762,165 @@ export class MemoryStore {
    *   详见 writeToDisk 与 store-lock.js 顶部的说明。
    */
   save(reviewCommit) {
-    const run = this.saveChain.then(() => this.writeToDisk(reviewCommit))
+    const batch = this.editBatch
+    const run = this.saveChain.then(() => {
+      if (batch !== this.editBatch) throw memoryBusy()
+      return this.writeToDisk(reviewCommit)
+    })
     this.saveChain = run.then(() => {}, () => {})
     return run
+  }
+
+  /** Internal attachment transaction. Callback must use ctx, not reenter saveChain. */
+  withAttachmentWrite(callback) {
+    const run = this.saveChain.then(() => this.#attachmentWrite(callback))
+    this.saveChain = run.then(() => {}, () => {})
+    return run
+  }
+
+  async #attachmentWrite(callback) {
+    let lock
+    try {
+      lock = await acquireLock(this.dataFile, {
+        staleMs: this.lockStaleMs, retries: this.lockRetries, backoffMs: this.lockBackoffMs, onWarn: this.onWarn,
+      })
+    } catch { throw attachmentError('STORE_UNAVAILABLE') }
+    if (!lock.ok) throw attachmentError(lock.contended || lock.heldBy ? 'BUSY' : 'STORE_UNAVAILABLE')
+    this.lockStats.acquired++
+    if (lock.stale) this.lockStats.stolen++
+
+    let active = true
+    let lockStamp, current, used
+    const pending = new Set()
+    const checkLease = () => {
+      try {
+        if (!active || !lockStamp || attachmentStamp(lock.lockPath)?.stamp !== lockStamp.stamp) {
+          throw attachmentError('STORE_UNAVAILABLE')
+        }
+        assertLockHeld(lock)
+      } catch { throw attachmentError('STORE_UNAVAILABLE') }
+    }
+    const check = () => current.view.check()
+    const insertOne = async (fields, id, sessionId, createdAt) => {
+      check()
+      validateAttachmentRecord(fields, id, sessionId, createdAt)
+      const occupied = () => this.memories.has(id) || this.tombstones.has(id) ||
+        current.store.memories.has(id) || Object.hasOwn(current.table, id)
+      if (used || occupied()) throw attachmentError('CONFLICT')
+      const rec = current.store.#rememberRecord(fields, { id, createdAt, sessionId })
+      used = true
+      // Only append the reserved record; even a tombstoned physical row is
+      // unchanged. Cache and staged ordinary edits are never inputs here.
+      const oldText = current.text ?? '[]'
+      const lastBracket = oldText.lastIndexOf(']')
+      const separator = current.hasRows ? ',' : ''
+      // Indent JSON's structural LF only, never U+2028/U+2029 inside strings.
+      const row = '  ' + JSON.stringify(rec, null, 2).replaceAll('\n', '\n  ')
+      const text = `${oldText.slice(0, lastBracket).trimEnd()}${separator}\n${row}\n${oldText.slice(lastBracket)}`
+      try {
+        await atomicWriteFile(this.dataFile, text, () => {
+          check()
+          if (occupied()) throw attachmentError('CONFLICT')
+        })
+        const committed = await this.#readAttachmentView(checkLease)
+        if (committed.text !== text) throw attachmentError('STORE_UNAVAILABLE')
+        // A normal first load may have started during I/O. Finish it before
+        // reconciling; otherwise it can overwrite the just-confirmed cache.
+        if (this.loading) await this.loading
+        const actual = committed.view.lookup(id)
+        if (!actual) throw attachmentError('STORE_UNAVAILABLE')
+        this.#adoptAttachmentView(committed)
+        current = committed
+        return structuredClone(actual)
+      } catch (error) {
+        if (error?.code === 'CONFLICT') throw error
+        throw attachmentError('STORE_UNAVAILABLE')
+      }
+    }
+    const insert = (...args) => {
+      const run = insertOne(...args)
+      pending.add(run)
+      const settle = () => pending.delete(run)
+      run.then(settle, settle)
+      return run
+    }
+    try {
+      try {
+        lockStamp = attachmentStamp(lock.lockPath)
+        current = await this.#readAttachmentView(checkLease)
+      } catch { throw attachmentError('STORE_UNAVAILABLE') }
+      const result = await callback(Object.freeze({ get view() { return current.view }, check, insert }))
+      if (pending.size) throw attachmentError('STORE_UNAVAILABLE')
+      return result
+    } finally {
+      active = false
+      if (pending.size) await Promise.allSettled(pending)
+      await releaseLock(this.dataFile, lock)
+    }
+  }
+
+  async #readAttachmentView(checkLease) {
+    checkLease()
+    const tombFile = this.tombstonePath
+    const mainInfo = attachmentStamp(this.dataFile)
+    const tombInfo = attachmentStamp(tombFile)
+    const text = await readAttachmentText(this.dataFile, mainInfo)
+    const tombText = await readAttachmentText(tombFile, tombInfo)
+    const arr = text === null ? [] : JSON.parse(text)
+    const table = tombText === null ? {} : JSON.parse(tombText)
+    if (!Array.isArray(arr) || !table || typeof table !== 'object' || Array.isArray(table) ||
+        Object.entries(table).some(([id, when]) => !id || !Number.isSafeInteger(when) || when < 0)) {
+      throw attachmentError('STORE_UNAVAILABLE')
+    }
+    const store = new MemoryStore(this.dataFile, { identityConfig: this.identityConfig })
+    const seen = new Set()
+    for (const record of arr) {
+      if (!record || typeof record.id !== 'string' || !record.id || seen.has(record.id)) {
+        throw attachmentError('STORE_UNAVAILABLE')
+      }
+      seen.add(record.id)
+      if (!Object.hasOwn(table, record.id)) store.memories.set(record.id, freezeAttachmentRecord(record))
+    }
+    const check = () => {
+      try {
+        checkLease()
+        if (attachmentStamp(this.dataFile)?.stamp !== mainInfo?.stamp ||
+            attachmentStamp(tombFile)?.stamp !== tombInfo?.stamp) {
+          throw attachmentError('STORE_UNAVAILABLE')
+        }
+      } catch { throw attachmentError('STORE_UNAVAILABLE') }
+    }
+    check()
+    const view = Object.freeze({
+      exists: !!mainInfo,
+      hasTombstones: !!tombInfo,
+      get records() { check(); return new Map(store.memories) },
+      lookup(id) { check(); return store.memories.get(id) },
+      tombstoned(id) { check(); return Object.hasOwn(table, id) },
+      check,
+      project(record) { check(); return store.projectOpenRecord(record) },
+    })
+    return { view, store, hasRows: arr.length > 0, text, table, sig: mainInfo?.sig || 'absent' }
+  }
+
+  #adoptAttachmentView({ store, table, sig }) {
+    // Ordinary writers mutate records in place; never share their objects
+    // with a committed attachment snapshot or with an insert receipt.
+    const committed = structuredClone(store.memories)
+    // Keep only real staged local edits, not stale rows already absent on disk.
+    // Any ordinary save behind this callback still owns those edits.
+    const staged = new Map([...this.memories].filter(([id, rec]) => JSON.stringify(rec) !== this.baseline.get(id)))
+    const merged = mergeMemories(staged, [...committed.values()], this.baseline)
+    const tombstones = new Map(this.tombstones)
+    for (const [id, when] of Object.entries(table)) {
+      if (!tombstones.has(id) || when > tombstones.get(id)) tombstones.set(id, when)
+    }
+    for (const id of tombstones.keys()) merged.delete(id)
+    this.memories = merged
+    this.tombstones = tombstones
+    this.baseline = new Map([...committed].map(([id, rec]) => [id, JSON.stringify(rec)]))
+    this.diskSig = sig
+    this.loaded = true
   }
 
   /**
@@ -673,13 +942,25 @@ export class MemoryStore {
       backoffMs: this.lockBackoffMs,
       onWarn: this.onWarn,
     })
+    // A positive busy signal must never turn into a blind write. Ordinary edits
+    // are staged on this instance before save(): drop the rejected batch, invalidate
+    // queued saves of that batch, and reload from committed storage on next use.
+    if (!lock.ok && lock.contended && !reviewCommit) {
+      this.editBatch++
+      this.loaded = false
+      this.memories = new Map()
+      this.tombstones = new Map()
+      this.baseline = new Map()
+      this.diskSig = null
+      this.onWarn('[mnemos-lock] 活动写者仍持有锁，本批未提交，重新读取后再试')
+      throw memoryBusy()
+    }
     if (lock.ok) {
       this.lockStats.acquired++
       if (lock.stale) this.lockStats.stolen++
     } else {
       if (reviewCommit) return false
-      // ★ fail-open：拿不到锁也照旧写。
-      //   理由是**错的代价不对称**：极小的覆盖概率 vs "记忆根本写不进去"（后者损失更大）。
+      // Legacy degradation is limited to paths without an identifiable active owner.
       this.lockStats.degraded++
       if (lock.reason === 'timeout') {
         const who = lock.heldBy ? `pid ${lock.heldBy.pid}@${lock.heldBy.host}` : '持有者不可读'
@@ -714,6 +995,8 @@ export class MemoryStore {
       }
 
       // ── ② 按 id 合并（三方：用 load 时的基线判断哪一侧真被改过）──
+      const beforeArchive = reviewCommit?.sealDiscussion &&
+        new Map([...this.memories].map(([id, record]) => [id, JSON.stringify(record)]))
       let local = this.memories
       if (reviewCommit) {
         const { graph, expectedVersion } = reviewCommit
@@ -733,6 +1016,10 @@ export class MemoryStore {
       const diskTombs = await readTombstones(this.dataFile)
       const union = mergeTombstones(Object.fromEntries(this.tombstones), diskTombs)
       const capped = capTombstones(union, this.maxTombstones)
+      const hasPendingTombstones = tombstoneChanged(diskTombs, capped.table)
+      // A task edge transaction changes one durable file. Never report failure
+      // after committing the graph because an unrelated tombstone flush failed.
+      if (reviewCommit?.taskWrite && hasPendingTombstones) return false
       if (capped.evicted > 0) {
         this.onWarn(`[mnemos-lock] 墓碑超过上限 ${this.maxTombstones}，已淘汰最旧的 ${capped.evicted} 条`)
       }
@@ -740,6 +1027,22 @@ export class MemoryStore {
       for (const id of this.tombstones.keys()) merged.delete(id)
       if (reviewCommit && !merged.has(reviewCommit.graph.id)) return false
       if (reviewCommit?.records?.some(record => !merged.has(record.id))) return false
+      if (reviewCommit?.taskEvidence?.length) {
+        try {
+          // We already hold the memory lock and are inside saveChain. Reuse
+          // the same strict reader as Ref, without waiting on our own save.
+          const snapshot = await this._readPointerView()
+          if (JSON.stringify(snapshot.lookup(reviewCommit.graph.id)) !== this.baseline.get(reviewCommit.graph.id)) return false
+          for (const evidence of reviewCommit.taskEvidence) {
+            // Both the committed target and the merged record must match. A
+            // stale/locally edited cache must not resurrect or replace it.
+            for (const target of [snapshot.lookup(evidence.targetId), merged.get(evidence.targetId)]) {
+              if (taskEvidenceState(evidence, target) !== 'TARGET_OK' ||
+                  evidenceTargetVersion(target) !== evidence.targetVersion) return false
+            }
+          }
+        } catch { return false }
+      }
       // 交接依赖只读：不能用本地旧副本覆盖并发作废或替代。
       for (const dep of reviewCommit?.handoffDependencies || []) {
         const current = merged.get(dep.id)
@@ -759,6 +1062,51 @@ export class MemoryStore {
         merged.set(event.id, event)
       }
 
+      if (reviewCommit?.sealDiscussion) {
+        const graph = reviewCommit.graph
+        try {
+          // Main lock -> SQLite only, after CAS, tombstones and review checks.
+          // Do not call readPointerView(): its saveChain already includes us.
+          const snapshot = await this._readPointerView()
+          const current = snapshot.lookup(graph.id)
+          if (!current || JSON.stringify(current) !== this.baseline.get(graph.id) ||
+              current.task?.id !== graph.task.id || current.sessionId !== graph.sessionId || !current.tags?.includes(TASK_OPEN_TAG) ||
+              current.tags.includes(TASK_CLOSED_TAG) || current.tags.includes(TASK_EXPIRED_TAG) ||
+              current.task.closedAt != null || current.task.reclaimedAt != null || current.source === 'deprecated' || current.supersededBy) return false
+          for (const other of snapshot.records.values()) {
+            if (other.id !== current.id && other.task?.id === current.task.id) return discussionFailure()
+          }
+          const { sealTaskLogs } = await import('./task-log.js')
+          const check = () => { assertLockHeld(lock); snapshot.check() }
+          check()
+          const sealed = await sealTaskLogs(this, current, check)
+          if (!sealed.ok) return discussionFailure(sealed.code)
+          check()
+          if (sealed.log) {
+            const { pointerId, rev, throughSeq } = sealed.log
+            graph.task.discussion = { id: `ptr:task/${graph.task.id}/discussion`, pointerId, rev, throughSeq, closed: true }
+          }
+          // Do not expose the closed graph or its result in memory before the
+          // rename. A failed rename leaves the Log sealed; retry is idempotent.
+          merged.set(graph.id, graph)
+          const committed = new Map([...merged].map(([id, record]) => [id, JSON.stringify(record)]))
+          await atomicWriteFile(this.dataFile, JSON.stringify([...merged.values()], null, 2), check)
+          // Saves queued during the rename still need their staged local edits.
+          for (const [id, record] of this.memories) {
+            if (id !== graph.id && JSON.stringify(record) !== beforeArchive.get(id)) merged.set(id, record)
+          }
+          for (const id of beforeArchive.keys()) if (!this.memories.has(id)) merged.delete(id)
+          this.memories = merged
+          this.baseline = committed
+          this.diskSig = await this._statSig().catch(() => null)
+          return true
+        } catch { return discussionFailure() }
+      }
+
+      const taskGraph = reviewCommit?.taskWrite ? reviewCommit.graph : null
+      const priorGraph = taskGraph && this.memories.get(taskGraph.id)
+      // Keep the proposed graph invisible until the rename has succeeded.
+      if (taskGraph) merged.set(taskGraph.id, priorGraph)
       const before = this.memories.size
       this.memories = merged
       if (merged.size < before) {
@@ -767,41 +1115,44 @@ export class MemoryStore {
       }
 
       // ── ④ 落盘：先 .tmp 再 rename（原子替换，不会留下半个文件）──
-      const arr = [...this.memories.values()]
+      const arr = [...this.memories.values()].map(record => taskGraph && record.id === taskGraph.id ? taskGraph : record)
       await atomicWriteFile(this.dataFile, JSON.stringify(arr, null, 2))
+      if (taskGraph && this.memories.get(taskGraph.id) === priorGraph) this.memories.set(taskGraph.id, taskGraph)
       // ★ 在**持锁期间**记签名：别的实例要写也得先拿锁，不会出现"签名其实是别人的"这种错位。
       this.diskSig = await this._statSig().catch(() => null)
       // ★ 基线更新为"刚合并并落盘的这份"：下一次 save 才判断得准
       this.recordBaseline()
 
       // 墓碑表与数据分开落盘；只有真的变过才写，避免每次 save 都多一次写盘
-      if (tombstoneChanged(diskTombs, capped.table)) {
+      if (hasPendingTombstones) {
         await writeTombstones(this.dataFile, capped.table)
       }
       return true
     } finally {
-      if (lock.ok) await releaseLock(this.dataFile)
+      if (lock.ok) await releaseLock(this.dataFile, lock)
     }
   }
 
-  async remember({
+  #rememberRecord({
     content, summary, tags, taskId, salience, source, sessionId, supersedes,
     category, identityStatus, occurredAt,
-  }) {
-    await this.ensureLoaded()
+  }, reserved) {
     // ★ 凭据卡口（写入收口）：记忆是**跨会话共享 + 会被反复召回**的明文文件，
     //   一个 key 进了记忆会在每次相关会话里被注入上下文，比一次性泄露更糟。
     //   策略 = **拒写**（模型可以改写后重试，所以无损）；错误信息里**不含命中内容**。
     const hits = findSecrets(`${summary || ''}\n${content || ''}`)
     if (hits.length) {
-      throw new Error(
+      const error = new Error(
         `拒绝写入记忆：内容里疑似含凭据（命中模式：${describeHits(hits)}）。` +
         `记忆体是跨会话明文存储且会被反复召回，因此不落盘。` +
         `请移除该段内容后重试；若它是占位符或示例，请改用明显不可用的形式（如 <YOUR_KEY>）。`
       )
+      if (reserved) error.code = 'INVALID_ARGS'
+      throw error
     }
-    const id = randomUUID()
-    const now = Date.now()
+    const id = reserved ? reserved.id : randomUUID()
+    const now = reserved ? reserved.createdAt : Date.now()
+    if (reserved) sessionId = reserved.sessionId
     const recTags = Array.isArray(tags) ? [...new Set(tags.map(tag => String(tag).replace(/^(task|assign)=(?=[^=:\s]+$)/u, '$1:')))] : []
     const wantAuto = source === 'autobiography'
     const autoCategory = wantAuto
@@ -820,7 +1171,7 @@ export class MemoryStore {
     if (wantIdentity) {
       const supersededIds = new Set(Array.isArray(supersedes) ? supersedes.map(String) : [])
       const kind = identityKindOf({ tags: recTags })
-      const cap = identityBudgetOf(kind)
+      const cap = identityBudgetOf(kind, this.identityConfig)
       identityKindFinal = kind
       const currentIdentityChars = [...this.memories.values()]
         .filter((m) => m.source === 'autobiography' &&
@@ -895,6 +1246,20 @@ export class MemoryStore {
         if (!rec.tags.includes(t)) rec.tags.push(t)
       }
     }
+    return rec
+  }
+
+  async remember(input) {
+    if (Object.hasOwn(input, 'attach')) throw attachmentError('INVALID_ARGS')
+    const {
+      content, summary, tags, taskId, salience, source, sessionId, supersedes, category, identityStatus, occurredAt,
+    } = input
+    await this.ensureLoaded()
+    const rec = this.#rememberRecord({
+      content, summary, tags, taskId, salience, source, sessionId, supersedes, category, identityStatus, occurredAt,
+    })
+    const { id, category: autoCategory } = rec
+    const wantAuto = rec.source === 'autobiography'
     this.memories.set(id, rec)
     // 「写纠正 + 作废旧条」必须在同一个动作里完成：
     // 否则只新建一条纠正、旧结论仍以原 source 被召回，记忆库会同时存在互相矛盾的结论。
@@ -931,7 +1296,7 @@ export class MemoryStore {
     // 分层预算（2026-11-16）：只用**同层**的字数去比同层的预算——两层互不侵占，
     // 被挡时也必须报出是哪一层不够。
     const kind = rec.identityKind || identityKindOf(rec)
-    const budget = identityBudgetOf(kind)
+    const budget = identityBudgetOf(kind, this.identityConfig)
     const used = [...this.memories.values()]
       .filter((m) => m.source === 'autobiography' &&
         m.identityStatus !== 'candidate' &&
@@ -939,7 +1304,8 @@ export class MemoryStore {
         !isIdentityPointer(m) &&
         (m.identityKind || identityKindOf(m)) === kind)
       .reduce((sum, m) => sum + String(m.summary || '').length, 0)
-    const injected = rec.identityStatus === 'core'
+    const injected = rec.identityStatus === 'core' &&
+      this.autobiographyCompactV2().entries.some(entry => entry.id === rec.id)
     return {
       required: true,
       injected,
@@ -1260,14 +1626,87 @@ export class MemoryStore {
     return await searchAssociative(this.fansearchCorpus(), query, opts)
   }
 
+  // A merged MemoryStore may retain a record absent from the latest disk image.
+  // Ref reads and the integrity CLI must not infer existence from that cache.
+  async readPointerView() {
+    await this.saveChain
+    return this._readPointerView()
+  }
+
+  async _readPointerView() {
+    const view = new MemoryStore(this.dataFile, { identityConfig: this.identityConfig })
+    // Replacing a file may preserve both its size and its modification time.
+    // Use the same identity stamp around the read and again inside SQLite.
+    function signature(file) {
+      const st = statSync(file, { bigint: true, throwIfNoEntry: false })
+      return st ? `${st.dev}:${st.ino}:${st.ctimeNs}:${st.mtimeNs}:${st.size}` : 'absent'
+    }
+    const { arr, sig } = await view._readMemorySnapshot(() => signature(this.dataFile))
+    if (sig === 'absent') throw new Error('missing memory snapshot')
+    for (const record of arr) {
+      if (!record || typeof record.id !== 'string' || !record.id || view.memories.has(record.id)) {
+        throw new Error('memory.json 含无效或重复的记录 ID')
+      }
+      view.memories.set(record.id, record)
+    }
+    // The ordinary save path intentionally tolerates a broken tombstone table.
+    // A Ref must instead fail closed. Check it even if memory.json did not change.
+    const tombFile = this.tombstonePath
+    const tombSig = signature(tombFile)
+    if (tombSig !== 'absent') {
+      const table = JSON.parse(await fs.readFile(tombFile, 'utf8'))
+      if (!table || typeof table !== 'object' || Array.isArray(table)) throw new Error('memory-tombstones.json 不是墓碑表')
+      for (const id of Object.keys(table)) view.memories.delete(id)
+    }
+    for (const id of this.tombstones.keys()) view.memories.delete(id)
+    // A writer can wait for SQLite while a different process retires the target.
+    // Lookup is synchronous inside that transaction; fail instead of using the old view.
+    const check = () => {
+      if (signature(this.dataFile) !== sig || signature(tombFile) !== tombSig) {
+        throw new Error('memory snapshot changed')
+      }
+    }
+    check()
+    return {
+      records: view.memories,
+      check,
+      lookup(id) { check(); return view.memories.get(id) },
+      project(record) { return view.projectOpenRecord(record) },
+    }
+  }
+
   async open(id) {
     const m = this.memories.get(id)
     if (!m) return null
+    if (m.tags?.includes(TASK_GRAPH_TAG) && m.task) {
+      // A UUID graph open must not let an old process write stale graph
+      // contents over newly committed evidence (recency wins the merge).
+      let snapshot
+      try { snapshot = await this.readPointerView() } catch {
+        return this.projectOpenRecord(m, false)
+      }
+      try {
+        const projected = snapshot.project(snapshot.lookup(id))
+        snapshot.lookup(id) // Validate again after synchronous evidence projection.
+        return projected
+      } catch { return this.projectOpenRecord(m, false) }
+    }
     m.recency = Date.now()
     await this.save()
+    return this.projectOpenRecord(m)
+  }
+
+  // Ref reads share the exact UUID projection, but must not write an access time
+  // back over a target that another process may just have retired.
+  projectOpenRecord(m, evidenceVerified = true) {
+    if (!m) return null
+    // Project current limits without rewriting the original write receipt.
+    if (m.source === 'autobiography' && m.category === 'identity') {
+      return { ...m, inject: this.injectStatus(m, { requestedCandidate: m.inject?.reason === 'requested-candidate' }) }
+    }
     // ★ V6-21：任务图 open 返回**读时投影**（不写回 detail，避免副本与陈旧）。
     if ((m.tags || []).includes(TASK_GRAPH_TAG) && m.task) {
-      const brief = this.renderTaskBrief(m.task.id)
+      const brief = this.renderTaskBrief(m.task.id, evidenceVerified)
       if (brief) return { ...m, detail: brief }
     }
     return m
@@ -1290,6 +1729,63 @@ export class MemoryStore {
     this.tombstones.set(id, Date.now())
     await this.save()
     return [m]
+  }
+
+  _cleanupUncited(select, annotate) {
+    const run = this.saveChain.then(async () => {
+      const lock = await acquireLock(this.dataFile, {
+        staleMs: this.lockStaleMs, retries: this.lockRetries, backoffMs: this.lockBackoffMs, onWarn: this.onWarn,
+      })
+      if (!lock.ok) return null
+      try {
+        const snapshot = await this._readPointerView()
+        const { scanned, candidates } = select(snapshot.records)
+        const protectedIds = new Set([...snapshot.records.values()].flatMap(m =>
+          m.task && m.tags?.includes(TASK_GRAPH_TAG) ? taskFixedTargetIds(m.task) : []))
+        const deleted = candidates.filter(m => !protectedIds.has(m.id) &&
+          (!this.memories.has(m.id) || JSON.stringify(this.memories.get(m.id)) === this.baseline.get(m.id)))
+        if (!deleted.length) return { scanned, deleted, canceled: candidates.length }
+        const prior = Object.fromEntries(this.tombstones)
+        const disk = await readTombstones(this.dataFile)
+        const table = mergeTombstones(prior, disk)
+        for (const m of deleted) table[m.id] = Date.now()
+        // Bound batch deletions so every new tombstone survives the cap.
+        const capped = capTombstones(table, this.maxTombstones).table
+        const actual = deleted.filter(m => Object.hasOwn(capped, m.id))
+        if (!actual.length) return { scanned, deleted: [], canceled: candidates.length }
+        const records = new Map(snapshot.records)
+        for (const m of actual) records.delete(m.id)
+        if (annotate) annotate(records, actual, protectedIds)
+        const committed = new Map([...records].map(([id, record]) => [id, JSON.stringify(record)]))
+        snapshot.check()
+        // Tombstones are the logical commit point. If physical compaction
+        // fails, restore the previous table while holding the same lock.
+        await writeTombstones(this.dataFile, capped)
+        try {
+          await atomicWriteFile(this.dataFile, JSON.stringify([...records.values()], null, 2))
+        } catch (error) {
+          try { await writeTombstones(this.dataFile, disk) } catch (rollbackError) {
+            this.onWarn(`[mnemos-cleanup] 墓碑恢复未确认：${rollbackError?.code || 'STORE_UNAVAILABLE'}`)
+          }
+          throw error
+        }
+        this.tombstones = new Map(Object.entries(capped))
+        // A normal remember may have staged local records while cleanup was
+        // awaiting I/O. Keep those without adopting absent cached records.
+        for (const [id, local] of this.memories) {
+          if (!this.tombstones.has(id) && JSON.stringify(local) !== this.baseline.get(id)) records.set(id, local)
+        }
+        this.memories = records
+        this.diskSig = await this._statSig().catch(() => null)
+        this.baseline = committed
+        return { scanned, deleted: actual, canceled: candidates.length - actual.length }
+      } catch (error) {
+        this.onWarn(`[mnemos-cleanup] 自动清理未确认：${error?.code || 'STORE_UNAVAILABLE'}`)
+        return null
+      } finally { await releaseLock(this.dataFile, lock) }
+    })
+    this.saveChain = run.then(() => {}, () => {})
+    return run
   }
 
   shortBySession() {
@@ -1430,15 +1926,9 @@ export class MemoryStore {
     if (!data || typeof data !== 'object' || Array.isArray(data) || (data.action != null && data.action !== action)) {
       return { ok: false, reason: '提案正文类目或结构与整理请求不符' }
     }
-    const list = value => value === undefined || Array.isArray(value)
-    const ids = value => Array.isArray(value) && value.every(id => typeof id === 'string' && id.trim())
-    const item = value => value && typeof value === 'object' && typeof value.summary === 'string' && value.summary.trim() && (value.evidenceIds === undefined || ids(value.evidenceIds))
-    if (!['keep', 'remove', 'add', 'replace', 'merge'].every(key => list(data[key])) ||
-        !ids(data.keep ?? []) || !ids(data.remove ?? []) ||
-        !(data.add ?? []).every(item) ||
-        !(data.replace ?? []).every(x => item(x) && ids([x.id])) ||
-        !(data.merge ?? []).every(x => item(x) && ids(x.from) && x.from.length > 0)) {
-      return { ok: false, reason: '整理提案操作格式无效' }
+    const eligible = [...this.memories.values()].filter(m => eligibleForCuration(m, action))
+    try { checkCurationOperations(data, eligible, action) } catch (error) {
+      return { ok:false, reason: error.message === 'CURATION_SHAPE_INVALID' ? '整理提案操作格式无效' : '整理引用不再有效或操作冲突，未应用' }
     }
     const now = Date.now()
     const originGraph = taskId ? this.findTaskGraph(taskId) : null
@@ -1446,12 +1936,7 @@ export class MemoryStore {
       ? { kind: 'task', taskId, graphId: originGraph.id }
       : { kind: 'curation', proposalId }
     const taskTags = originGraph ? [`${TASK_TAG_PREFIX}${taskId}`, 'task'] : []
-    const active = (cat) => [...this.memories.values()].filter((m) =>
-      m.source === 'autobiography' && autobiographyCategoryOf(m) === cat &&
-      m.identityStatus !== 'candidate' && m.identityStatus !== 'archived' &&
-      !(cat === 'identity' && (m.tags || []).includes('identity-pointer'))
-    )
-    const old = new Map(active(action).map((m) => [m.id, m]))
+    const old = new Map(eligible.filter(m => m.identityStatus !== 'candidate').map(m => [m.id, m]))
     const snapshotOf = (m) => ({
       id: m.id, summary: m.summary, detail: m.detail || '',
       tags: [...(m.tags || [])], category: m.category || null, source: m.source,
@@ -1540,7 +2025,7 @@ export class MemoryStore {
         pools[kind] += String(x && x.summary || '').trim().length
       }
       for (const kind of [IDENTITY_KIND_PORTRAIT, IDENTITY_KIND_RULE]) {
-        const cap = identityBudgetOf(kind)
+        const cap = identityBudgetOf(kind, this.identityConfig)
         const total = pools[kind]
         if (total > cap) {
           return {
@@ -1593,7 +2078,7 @@ export class MemoryStore {
       const first = (x.from || [])[0]
       const firstRec = first ? old.get(String(first)) : null
       const kind = x.kind || (firstRec && (firstRec.identityKind || identityKindOf(firstRec)))
-      const rec = makeRecord(x.summary, x.why, [], kind)
+      const rec = makeRecord(x.summary, x.why, x.evidenceIds, kind)
       for (const id of x.from || []) retire(old.get(String(id)), rec.id, true)
     }
     for (const x of data.add || []) {
@@ -1661,7 +2146,7 @@ export class MemoryStore {
    * @returns {{entries:{category:string,label:string,summary:string}[],
    *            used:number, budget:number, unselected:number,
    *            unselectedByCategory:{ability:number,event:number,other:number}}}
-   *   `unselected` 与 `unselectedByCategory` 是**实数**（F-12 那一行要用真值，不许"可能还有"）。
+   *   `unselected` 与 `unselectedByCategory` 供调用方统计，不拼入固定提示。
    */
   autobiographyCompact({ budget = 2000, floorRatio = 0.15, floorMin = 200 } = {}) {
     // 类目定义。`other` 是兜底类目：只要带了三类标签里**任意一个**就不算其他。
@@ -1779,7 +2264,7 @@ export class MemoryStore {
       relaxed = false // 真的取出了东西 → 下一轮恢复配额约束（配额继续起作用）
     }
 
-    // ── 未注入的**实数**（F-12 那一行要用）：按类目统计，用**对象身份**判定 ──
+    // ── 按类目统计未选条目，用**对象身份**判定 ──
     // 不用"比对摘要文本"：两条摘要恰好相同（"无。"这类）时文本比对会数错，身份不会。
     // ★ V6-29：decision 也计入；身份候选不参与（它们本来就不该注入/召回）。
     const unselectedByCategory = { identity: 0, decision: 0, ability: 0, experience: 0, event: 0, other: 0 }
@@ -1811,8 +2296,8 @@ export class MemoryStore {
    * - event/other 不固定；unselected 计入全部类目
    */
   autobiographyCompactV2({
-    portraitBudget = DEFAULT_IDENTITY_PORTRAIT_BUDGET,
-    ruleBudget = DEFAULT_IDENTITY_RULE_BUDGET,
+    portraitBudget = identityBudgetOf(IDENTITY_KIND_PORTRAIT, this.identityConfig),
+    ruleBudget = identityBudgetOf(IDENTITY_KIND_RULE, this.identityConfig),
     recentDecisions = DEFAULT_RECENT_DECISION_COUNT,
     maxExperiences = DEFAULT_IMPORTANT_EXPERIENCE_COUNT,
   } = {}) {
@@ -2034,7 +2519,7 @@ export class MemoryStore {
    *   不是"刚好没长"）。
    *
    * 规则：**同时满足"不在最近 keepRecent 条内"且"超过 keepMs"** 才销毁（双条件 = 双保险）；
-   *   其余保留。销毁走 `delete()` → **带墓碑**（跨进程旧副本复活不了）。
+   *   其余保留。自动销毁还需在写锁内确认没有固定证据引用，并保留墓碑。
    *
    * 为什么不"归档为长期"：那正好违反"只存短期、不转长期"，而且 cold 记录照样会被召回（噪音）。
    * 为什么销毁要留台账：销毁不可逆，至少要让"删过什么"可查 —— 往 `validation-prune.jsonl`
@@ -2052,18 +2537,14 @@ export class MemoryStore {
     audit = true,
   } = {}) {
     await this.ensureLoaded()
-    const list = [...this.memories.values()]
-      .filter((m) => m.source === 'validation')
-      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-    if (list.length === 0) return { scanned: 0, deleted: 0, kept: 0, auditFile: null }
-
-    const keep = new Set()
-    list.forEach((m, i) => {
-      const recentEnough = i < keepRecent
-      const freshEnough = now - (m.createdAt || m.recency || 0) < keepMs
-      if (recentEnough || freshEnough) keep.add(m.id)
+    const result = await this._cleanupUncited(records => {
+      const list = [...records.values()].filter(m => m.source === 'validation')
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+      return { scanned: list.length, candidates: list.filter((m, i) =>
+        !(i < keepRecent) && !(now - (m.createdAt || m.recency || 0) < keepMs)) }
     })
-    const doomed = list.filter((m) => !keep.has(m.id))
+    const scanned = result?.scanned ?? [...this.memories.values()].filter(m => m.source === 'validation').length
+    const doomed = result?.deleted || []
 
     let auditFile = null
     if (doomed.length && audit && typeof this.dataFile === 'string' && this.dataFile) {
@@ -2086,8 +2567,7 @@ export class MemoryStore {
         auditFile = null // 台账写不了不阻塞销毁本身（但回执里如实为 null）
       }
     }
-    for (const m of doomed) await this.delete(m.id)
-    return { scanned: list.length, deleted: doomed.length, kept: keep.size, auditFile }
+    return { scanned, deleted: doomed.length, kept: scanned - doomed.length, auditFile }
   }
 
   /* ───────────────── 任务图（多 agent 协作的协调中枢，2026-10-17 定稿）─────────────────
@@ -2593,77 +3073,134 @@ export class MemoryStore {
     }
   }
 
+  async _resolveTaskEvidence(ref, sessionId, getView) {
+    if (!ref.ok) return evidenceFailure(ref.code)
+    try {
+      const view = await getView()
+      const id = ref.id + (ref.rev === undefined ? '' : `@${ref.rev}`) + (ref.key === undefined ? '' : `#${ref.key}`)
+      let resolved
+      if (ref.seq !== undefined) {
+        const { TaskLogStore } = await import('./task-log.js')
+        // This only resolves immutable Log sequence mappings. The main-store
+        // commit separately compares the graph CAS and target digest/version.
+        resolved = await new TaskLogStore(this).resolve(id, sessionId)
+      } else {
+        resolved = await new PointerStore(this.dataFile).resolve(id, { sessionId, maintainer: false }, view.lookup)
+      }
+      if (!resolved.ok) return evidenceFailure(resolved.code)
+      if (resolved.kind === 'collection') return evidenceFailure('TYPE_MISMATCH')
+      const record = view.lookup(resolved.targetId)
+      if (!record) return evidenceFailure('TARGET_MISSING')
+      if (record.source === 'deprecated' || record.supersededBy) return evidenceFailure('TARGET_DEPRECATED')
+      if (record.tags?.includes(TASK_GRAPH_TAG)) return { ok: false, reason: '固定证据不能引用任务图；请用 links' }
+      const evidence = makeTaskEvidence(ref, resolved, record)
+      return evidence ? { ok: true, record, evidence } : evidenceFailure('STORE_UNAVAILABLE')
+    } catch { return evidenceFailure('STORE_UNAVAILABLE') }
+  }
+
+  async _saveTaskEvidenceEdges(graph, expectedVersion, taskEvidence) {
+    try {
+      return await this.save({ graph, expectedVersion, taskEvidence, taskWrite: true })
+    } catch { return false }
+  }
+
   /**
    * ★ V6-21：追加一条**已完成里程碑**（只追加，不整表替换）。
    * `memoryId` 可选：有产物/证据时指向那条记忆（它必须带本任务的 tag）。
    */
   async appendTaskDone({ taskId, text, memoryId = null, sessionId = null } = {}) {
     if (taskInputHasSecrets(arguments[0])) return { ok: false, reason: '任务输入疑似含凭据，请脱敏后重试' }
+    if (hasEvidenceInput(arguments[0])) return evidenceFailure('INVALID_ARGS')
     await this.ensureLoaded()
-    const graph = this.findOpenTask(taskId)
-    if (!graph) return { ok: false, reason: `找不到未收尾的任务 ${taskId}` }
-    if (!graph.sessionId || graph.sessionId !== sessionId) {
+    const currentGraph = this.findOpenTask(taskId)
+    if (!currentGraph) return { ok: false, reason: `找不到未收尾的任务 ${taskId}` }
+    if (!currentGraph.sessionId || currentGraph.sessionId !== sessionId) {
       return { ok: false, reason: '只有创建这张任务图的会话能更新它（单写者）' }
     }
     const clipped = clipText(text, TASK_DONE_TEXT_MAX)
     if (!clipped.text) return { ok: false, reason: 'text 不能为空' }
+    const expectedVersion = currentGraph.version
+    const graph = structuredClone(currentGraph)
     let id = null
+    let evidence, evidenceSource
     if (memoryId) {
-      const m = this.memories.get(String(memoryId))
+      const ref = taskEvidenceRef(String(memoryId), taskId)
+      const fixed = ref && await this._resolveTaskEvidence(ref, sessionId, () => this.readPointerView())
+      if (fixed && !fixed.ok) return fixed
+      const m = fixed ? fixed.record : this.memories.get(String(memoryId))
       if (!m) return { ok: false, reason: `memoryId ${memoryId} 不存在` }
       if (!tagMatches(m.tags, `${TASK_TAG_PREFIX}${taskId}`)) {
-        return { ok: false, reason: `memoryId ${memoryId} 不属于任务 ${taskId}` }
+        return { ok: false, reason: `memoryId 不属于任务 ${taskId}` }
       }
       id = m.id
+      evidence = fixed?.evidence
+      if (evidence && m.source === 'external') evidenceSource = 'external'
     }
     const now = Date.now()
     graph.task.done = Array.isArray(graph.task.done) ? graph.task.done : []
-    graph.task.done.push({ text: clipped.text, at: now, ...(id ? { id } : {}) })
+    graph.task.done.push({ text: clipped.text, at: now, ...(id ? { id } : {}),
+      ...(evidence ? { evidence } : {}), ...(evidenceSource ? { evidenceSource } : {}) })
     graph.version += 1
     graph.recency = now
     graph.task.lastActivityAt = now
     graph.detail = this.renderTaskGraph(graph.task)
-    await this.save()
+    if (!(await this._saveTaskEvidenceEdges(graph, expectedVersion, evidence ? [evidence] : []))) {
+      return { ok: false, reason: '里程碑冲突、证据已变化或存储忙；请重新核对任务图' }
+    }
     return { ok: true, taskId, doneCount: graph.task.done.length, truncated: clipped.truncated }
   }
 
   /**
    * ★ V6-21：登记"本任务依赖的既有记忆"（调取已有结论/外部输入）。
-   * 只存 `{id, why?}`：外部性/作废状态读时从记忆现取，**不复制**。
+   * 普通 UUID/技能保留旧形状；指针另存固定证据元数据，**不复制正文**。
    */
   async citeTaskMemories({ taskId, ids = [], why = '', sessionId = null } = {}) {
     if (taskInputHasSecrets(arguments[0])) return { ok: false, reason: '任务输入疑似含凭据，请脱敏后重试' }
+    if (hasEvidenceInput(arguments[0]) || (Array.isArray(ids) && ids.some(id => typeof id !== 'string'))) return evidenceFailure('INVALID_ARGS')
     await this.ensureLoaded()
-    const graph = this.findOpenTask(taskId)
-    if (!graph) return { ok: false, reason: `找不到未收尾的任务 ${taskId}` }
-    if (!graph.sessionId || graph.sessionId !== sessionId) {
+    const currentGraph = this.findOpenTask(taskId)
+    if (!currentGraph) return { ok: false, reason: `找不到未收尾的任务 ${taskId}` }
+    if (!currentGraph.sessionId || currentGraph.sessionId !== sessionId) {
       return { ok: false, reason: '只有创建这张任务图的会话能更新它（单写者）' }
     }
-    const list = [...new Set((Array.isArray(ids) ? ids : []).map((x) => String(x || '').trim()).filter(Boolean))]
+    const expectedVersion = currentGraph.version
+    const graph = structuredClone(currentGraph)
+    const list = [...new Set((Array.isArray(ids) ? ids : []).map(x => x.trim()).filter(Boolean))]
     if (!list.length) return { ok: false, reason: 'ids 不能为空' }
-    const kinds = new Map()
+    let snapshot
+    const getView = () => (snapshot ??= this.readPointerView())
+    const entries = []
     for (const id of list) {
       if (id.startsWith('skill:')) {
-        kinds.set(id, 'skill')
+        entries.push({ id, kind: 'skill' })
         continue
       }
-      const m = this.memories.get(id)
+      const ref = taskEvidenceRef(id, taskId)
+      const fixed = ref && await this._resolveTaskEvidence(ref, sessionId, getView)
+      if (fixed && !fixed.ok) return fixed
+      const m = fixed ? fixed.record : this.memories.get(id)
       if (!m) return { ok: false, reason: `记忆 ${id} 不存在` }
       if ((m.tags || []).includes(TASK_GRAPH_TAG)) {
         return { ok: false, reason: `${id} 是任务图；任务图请用 links 链接，不要放进 uses` }
       }
-      kinds.set(id, taskUseKindOf({ id }, m))
+      entries.push({ id: m.id, kind: fixed && m.source === 'external' ? 'memory:external' : taskUseKindOf({ id }, m),
+        ...(fixed ? { evidence: fixed.evidence } : {}) })
     }
     const clipped = clipText(why, TASK_USE_WHY_MAX)
     graph.task.uses = Array.isArray(graph.task.uses) ? graph.task.uses : []
-    const existing = new Set(graph.task.uses.map((u) => u.id))
-    const fresh = list.filter((id) => !existing.has(id))
+    const existing = new Set(graph.task.uses.map(taskEvidenceKey))
+    const fresh = entries.filter(entry => {
+      const key = taskEvidenceKey(entry)
+      if (existing.has(key)) return false
+      existing.add(key)
+      return true
+    })
     const skipped = list.length - fresh.length
     if (graph.task.uses.length + fresh.length > TASK_USES_MAX) {
       return { ok: false, reason: `uses 最多 ${TASK_USES_MAX} 条（已有 ${graph.task.uses.length}）` }
     }
-    for (const id of fresh) {
-      graph.task.uses.push({ id, kind: kinds.get(id), ...(clipped.text ? { why: clipped.text } : {}) })
+    for (const entry of fresh) {
+      graph.task.uses.push({ ...entry, ...(clipped.text ? { why: clipped.text } : {}) })
     }
     if (fresh.length) {
       const now = Date.now()
@@ -2671,7 +3208,9 @@ export class MemoryStore {
       graph.recency = now
       graph.task.lastActivityAt = now
       graph.detail = this.renderTaskGraph(graph.task)
-      await this.save()
+      if (!(await this._saveTaskEvidenceEdges(graph, expectedVersion, entries.map(entry => entry.evidence).filter(Boolean)))) {
+        return { ok: false, reason: '登记依赖冲突、证据已变化或存储忙；请重新核对任务图' }
+      }
     }
     return { ok: true, taskId, added: fresh.length, skipped, usesCount: graph.task.uses.length, truncated: clipped.truncated }
   }
@@ -2693,13 +3232,24 @@ export class MemoryStore {
     return { approved, passed }
   }
 
-  renderTaskBrief(taskId) {
+  renderTaskBrief(taskId, evidenceVerified = true) {
     const graph = this.findTaskGraph(taskId)
     if (!graph) return null
     const task = graph.task || {}
     const isOpen = (graph.tags || []).includes(TASK_OPEN_TAG)
     const status = task.reclaimedAt || (graph.tags || []).includes(TASK_EXPIRED_TAG) ? '未收尾（已归档）' : isOpen ? 'open' : 'closed'
     const lines = [`任务 ${taskId}［${status}］`, `目标：${task.goal || ''}`]
+    if (task.discussion) {
+      const { id, rev, throughSeq } = task.discussion
+      lines.push(`讨论已封写：${id}@${rev}；截至 #${throughSeq}`)
+    }
+    const formatEvidence = entry => {
+      const e = entry.evidence
+      if (!e) return ''
+      const status = evidenceVerified ? taskEvidenceState(e, this.memories.get(e.targetId)) : 'STORE_UNAVAILABLE'
+      const key = e.seq !== undefined ? `#${e.seq}` : e.key === undefined ? '' : `#${e.key} (keyRev=${e.keyRev})`
+      return ` · 固定证据 ${e.pointerId} @${e.rev}${key}；目标 ${e.targetId} v${e.targetVersion}［${status}］`
+    }
     if (task.checkpointOf) lines.push(`父任务：${task.checkpointOf.taskId} · 分工 ${task.checkpointOf.assign}`)
 
     if (Array.isArray(task.links) && task.links.length) {
@@ -2719,7 +3269,8 @@ export class MemoryStore {
       lines.push('', `已完成（${task.done.length}）：`)
       for (const d of shown) {
         const when = new Date(d.at).toISOString().slice(0, 10)
-        lines.push(`- ${when} ${d.text}` + (d.id ? `（${d.id}）` : ''))
+        lines.push(`- ${when} ${d.text}` + (d.evidence ?
+          (d.evidenceSource === 'external' ? '［外部］' : '') + formatEvidence(d) : d.id ? `（${d.id}）` : ''))
       }
       if (task.done.length > shown.length) lines.push(`- …另有 ${task.done.length - shown.length} 条`)
     }
@@ -2729,6 +3280,11 @@ export class MemoryStore {
       for (const u of task.uses) {
         const m = this.memories.get(u.id)
         const kind = taskUseKindOf(u, m)
+        if (u.evidence) {
+          const label = kind === 'memory:external' ? '外部' : taskUseLabel(kind)
+          lines.push(`- ［${label}］${u.why || '（未注明）'}${formatEvidence(u)}`)
+          continue
+        }
         const baseLabel = taskUseLabel(kind)
         const label = kind === 'memory' && m?.source === 'external' ? '外部' : baseLabel
         const src = !m || label === '外部' ? '' : (m.source === 'external' ? '·外部' : '·内部')
@@ -2738,8 +3294,10 @@ export class MemoryStore {
       }
     }
 
+    const unverifiedTargets = !evidenceVerified && new Set(taskFixedTargetIds(task))
     const members = [...this.memories.values()].filter(
-      (m) => m.id !== graph.id && tagMatches(m.tags, `${TASK_TAG_PREFIX}${taskId}`)
+     (m) => m.id !== graph.id && tagMatches(m.tags, `${TASK_TAG_PREFIX}${taskId}`)
+        && (!unverifiedTargets || !unverifiedTargets.has(m.id))
     )
     const isArchive = (m) => Boolean(m.archiveOf) || (m.tags || []).includes('session-archive')
     const archives = members.filter(isArchive)
@@ -2908,8 +3466,7 @@ export class MemoryStore {
     )
     for (const h of handoffs) handoffIds.add(h.id)
     const scratch = members.filter((m) => (m.tags || []).includes(TASK_SCRATCH_TAG) && !handoffIds.has(m.id))
-    const keptScratch = scratch.filter((m) => (m.tags || []).includes(TASK_KEEP_TAG))
-    const discarded = scratch.filter((m) => !(m.tags || []).includes(TASK_KEEP_TAG))
+    const discardCandidates = scratch.filter(m => !(m.tags || []).includes(TASK_KEEP_TAG))
     const missing = (task.assignments || [])
       .filter((a) => a.status === 'pending' || !a.handoffId)
       .map((a) => ({ id: a.id, task: a.task, status: a.status }))
@@ -2936,6 +3493,9 @@ export class MemoryStore {
          `（超时未收尾：超过保留窗口，闲置 ${idleHours} 小时没有任何进展，被机制强制归档）`)
       : (String(conclusion || '').trim() || '（未填）')
     const fmtClose = (ms) => new Date((Number(ms) || 0) + 8 * 3600_000).toISOString().replace('T', ' ').slice(0, 16)
+    const pendingCleanup = discardCandidates.length
+      ? `待核验的临时清扫候选（${discardCandidates.length}）：${discardCandidates.slice(0, 10).map(m => m.id).join(', ')}`
+      : '无丢弃的临时中间结果'
     const closureLines = [
       `--- 任务收尾（${fmtClose(now)}）---`,
       `结论：${effConclusion}`,
@@ -2950,9 +3510,7 @@ export class MemoryStore {
       ...(unlabeledHandoffs.length
         ? [`交接缺 assign 标签（${unlabeledHandoffs.length}）：${unlabeledHandoffs.map((x) => x.id).join(', ')}`]
         : []),
-      ...(discarded.length
-        ? [`已丢弃的临时中间结果（${discarded.length}）：${discarded.slice(0, 10).map((m) => m.id).join(', ')}`]
-        : ['无丢弃的临时中间结果']),
+      pendingCleanup,
     ]
     const closureText = closureLines.join('\n')
     const closureSummary = newSummary || `${expired ? '超时强制归档' : '收尾'}：${effConclusion.slice(0, 60)}`
@@ -3022,12 +3580,33 @@ export class MemoryStore {
       m.version += 1
     }
     const requireReview = Boolean(!expired && !abandoned && review)
-    if (!(await this.save({ graph, expectedVersion, records: [resultRecord, ...archivedMembers], requireReview }))) {
+    const saved = await this.save({ graph, expectedVersion, records: [resultRecord, ...archivedMembers],
+      requireReview, taskWrite: true, sealDiscussion: true })
+    if (saved !== true) {
+      if (saved?.ok === false) return saved
       return { ok: false, reason: '任务收尾冲突或存储忙，请重新打开任务图' }
     }
     this.rebuildSelfTimeline()
-    // ★ 默认丢弃 scratch：不可逆，所以在长期结论里**留了清单**（不是悄悄消失）
-    for (const m of discarded) await this.delete(m.id)
+    const cleanup = discardCandidates.length ? await this._cleanupUncited(records => {
+      const current = records.get(graph.id)
+      if (!current || current.task?.closedAt !== now) return { scanned: 0, candidates: [] }
+      const currentHandoffs = new Set((current.task.assignments || []).map(a => a.handoffId))
+      const candidates = discardCandidates.map(m => records.get(m.id)).filter(m =>
+        m && m.id !== resultRecord.id && !currentHandoffs.has(m.id) && tagMatches(m.tags, tag) && m.tags?.includes(TASK_SCRATCH_TAG) &&
+        !m.tags.includes(TASK_KEEP_TAG) && !m.tags.some(t => typeof t === 'string' && /^assign[:=][^\s:=]+$/.test(t)))
+      return { scanned: scratch.length, candidates }
+    }, (records, deleted, protectedIds) => {
+      if (protectedIds.has(resultRecord.id)) return
+      const record = records.get(resultRecord.id)
+      const detail = record?.detail
+      if (typeof detail !== 'string' || !detail.endsWith(pendingCleanup)) return
+      const removed = `已丢弃的临时中间结果（${deleted.length}）：${deleted.slice(0, 10).map(m => m.id).join(', ')}`
+      const kept = discardCandidates.length - deleted.length
+      records.set(record.id, { ...record, detail: detail.slice(0, -pendingCleanup.length) + removed +
+        (kept ? `\n清扫候选中保留或未找到（${kept}）` : ''),
+        version: record.version + 1 })
+    }) : null
+    const discarded = cleanup?.deleted || []
     const finalEvidence = review && this.reviewEvidence(graph)
     return {
       ok: true,
@@ -3041,7 +3620,7 @@ export class MemoryStore {
         count: discarded.length,
         items: discarded.slice(0, 5).map((m) => ({ id: m.id, summary: String(m.summary || '').slice(0, 60) })),
       },
-      keptScratch: keptScratch.length,
+      keptScratch: scratch.length - discarded.length,
       doneCount: (task.done || []).length,
       usesCount: (task.uses || []).length,
       linksCount: (task.links || []).length,
@@ -3050,6 +3629,7 @@ export class MemoryStore {
         return { id: g.id, status, verdict: status === '待重审' ? null : g.verdict, reworkCount: g.reworkCount }
       }) } : null,
       abandoned: abandoned === true,
+      ...(task.discussion ? { discussion: { ...task.discussion } } : {}),
       ...(expired ? { expired: true, idleHours } : {}),
     }
   }
@@ -3064,8 +3644,10 @@ export class MemoryStore {
  /** 超时强制归档（机制调用）：跳过所有者校验，结论里写清"超时未收尾"。 */
   async expireTask({ taskId, now = Date.now(), maxOpenMs = 0 } = {}) {
     await this.ensureLoaded()
-    const graph = this.findOpenTask(taskId)
-    if (!graph || now - (graph.task.lastActivityAt || graph.createdAt || 0) < maxOpenMs) return { ok: false }
+    const currentGraph = this.findOpenTask(taskId)
+    if (!currentGraph || now - (currentGraph.task.lastActivityAt || currentGraph.createdAt || 0) < maxOpenMs) return { ok: false }
+    const expectedVersion = currentGraph.version
+    const graph = structuredClone(currentGraph)
     const tag = `${TASK_TAG_PREFIX}${taskId}`
     const missing = (graph.task.assignments || []).filter(a => a.status === 'pending' || !a.handoffId)
       .map(({ id, task, status }) => ({ id, task, status }))
@@ -3073,13 +3655,15 @@ export class MemoryStore {
     graph.task.reclaimedAt = now
     graph.version += 1
     graph.detail = this.renderTaskGraph(graph.task)
+    const records = []
     for (const record of this.memories.values()) {
-      if (record === graph || !tagMatches(record.tags, tag) || record.layer === 'permanent') continue
-      record.layer = 'cold'
-      record.version += 1
+      if (record.id === graph.id || !tagMatches(record.tags, tag) || record.layer === 'permanent') continue
+      records.push({ ...record, layer: 'cold', version: record.version + 1 })
     }
-    await this.save()
-    return { ok: true, taskId, graphId: graph.id, expired: true, reclaimedAt: now, missing }
+    const saved = await this.save({ graph, expectedVersion, records, taskWrite: true, sealDiscussion: true })
+    if (saved !== true) return saved?.ok === false ? saved : { ok: false }
+    return { ok: true, taskId, graphId: graph.id, expired: true, reclaimedAt: now, missing,
+      ...(graph.task.discussion ? { discussion: { ...graph.task.discussion } } : {}) }
   }
 
   /**

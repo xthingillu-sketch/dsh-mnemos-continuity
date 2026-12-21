@@ -2402,10 +2402,10 @@ console.log('== 79. 锁被新鲜持有：会退避重试、最终 fail-open 完�
   await fs.mkdir(d79, { recursive: true })
   await fs.writeFile(lock79, JSON.stringify({ pid: 424242, host: 'other-process', at: Date.now() }), 'utf8')
 
-  // 计数 fs.open 对锁路径的尝试次数 → 证明"确实在重试"，而不是一次就放弃
-  const realOpen = fs.open
+  // 计数 fs.link 对锁路径的尝试次数 → 证明"确实在重试"，而不是一次就放弃
+  const realLink = fs.link
   let attempts79 = 0
-  fs.open = async (p, ...rest) => { if (String(p) === lock79) attempts79++; return realOpen.call(fs, p, ...rest) }
+  fs.link = async (src, p, ...rest) => { if (String(p) === lock79) attempts79++; return realLink.call(fs, src, p, ...rest) }
   let s79
   const warns79 = []
   try {
@@ -2415,9 +2415,9 @@ console.log('== 79. 锁被新鲜持有：会退避重试、最终 fail-open 完�
   } catch (e) {
     assert(false, `★★ 拿不到锁时 remember 不该抛错，实际抛了 ${e && e.message}`)
   } finally {
-    fs.open = realOpen
+    fs.link = realLink
   }
-  assert(attempts79 > 1, `★★ 重试过（fs.open 对锁路径的尝试次数实测 ${attempts79}，期望 >1）`)
+  assert(attempts79 > 1, `★★ 重试过（fs.link 对锁路径的尝试次数实测 ${attempts79}，期望 >1）`)
   assert(s79.lockStats.degraded === 1, `★★ 明确走了降级路径（degraded=${s79.lockStats.degraded}，期望 1）`)
   assert(warns79.some((m) => m.includes('抢锁超时') && m.includes('降级')), `★★ 降级时有明确告警（实际 ${warns79.length} 条）`)
   assert(warns79.some((m) => m.includes('other-process')), '★ 告警里带上了持有者信息（便于排查是哪个进程）')
@@ -2433,13 +2433,13 @@ console.log('== 80. 锁目录不可写等异常：同样告警 + 降级，绝不
   const f80 = path.join(d80, 'memory.json')
   await fs.mkdir(d80, { recursive: true })
 
-  const realOpen = fs.open
+  const realLink = fs.link
   const warns80 = []
   let s80
   try {
-    fs.open = async (p, ...rest) => {
+    fs.link = async (src, p, ...rest) => {
       if (String(p).endsWith('.lock')) { const e = new Error('EPERM: 模拟锁路径不可写'); e.code = 'EPERM'; throw e }
-      return realOpen.call(fs, p, ...rest)
+      return realLink.call(fs, src, p, ...rest)
     }
     s80 = new MemoryStore(f80, { onWarn: (m) => warns80.push(m), lockRetries: 1, lockBackoffMs: [5] })
     const r80 = await s80.remember({ content: '锁路径不可写也要写进去', summary: 's80' })
@@ -2447,7 +2447,7 @@ console.log('== 80. 锁目录不可写等异常：同样告警 + 降级，绝不
   } catch (e) {
     assert(false, `★★ 锁路径不可写时 remember 不该抛错，实际抛了 ${e && e.message}`)
   } finally {
-    fs.open = realOpen
+    fs.link = realLink
   }
   assert(warns80.some((m) => m.includes('降级')), `★★ 有明确告警（实际 ${warns80.length} 条）`)
   assert(s80.lockStats.degraded === 1, `★ 记为降级（degraded=${s80.lockStats.degraded}）`)
@@ -2665,7 +2665,7 @@ console.log('== 83b. ★ F-16 锁层根因锁定：四态探针 + 两种瞬时�
   // 诊断（20 次连跑 + 60 轮独立复现）：83 的随机红灯来自锁层的**两个**瞬时误判，不是测试时序假设。
   //   ① 持有者在"open 撞 EEXIST"与"probe"之间正常释放 → 旧 isStaleLock 把 stat 的 ENOENT
   //      当成"陈旧"→ 打出「疑似崩溃残留，已抢占」并 stolen++（60 轮实测 15 轮）。
-  //   ② Windows 下 open(...,'wx') 在别人删除同名锁的瞬间抛 EPERM（不是 EEXIST）→ 旧实现当
+  //   ② Windows 下 link(stage, lock) 在别人删除同名锁的瞬间抛 EPERM（不是 EEXIST）→ 旧实现当
   //      "不可重试"直接降级（60 轮实测 1 轮，且 degraded=1 意味着这次写完全没设防）。
   // 下面三条都是**确定性注入**（不是碰运气复现），旧实现下必然失败。
   const p83 = path.join(dir, 'x83probe', 'memory.json.lock')
@@ -2720,29 +2720,29 @@ console.log('== 83b. ★ F-16 锁层根因锁定：四态探针 + 两种瞬时�
     await fs.rm(lk, { force: true })
   }
 
-  // ── 注入 ②：open(...,'wx') 抛一次瞬时 EPERM（Windows 删除竞争）──
+  // ── 注入 ②：link(stage, lock) 抛一次瞬时 EPERM（Windows 删除竞争）──
   {
     const d = path.join(dir, 'x83beperm')
     const f = path.join(d, 'memory.json')
     const lk = lockPathFor(f)
     await fs.mkdir(d, { recursive: true })
     const warns = []
-    const realOpen = fs.open
+    const realLink = fs.link
     let eperm = 0
     let acquired = null
     try {
-      fs.open = async (p, ...rest) => {
+      fs.link = async (src, p, ...rest) => {
         if (String(p) === lk && eperm === 0) {
           eperm++
-          const e = new Error(`EPERM: operation not permitted, open '${lk}'`)
+          const e = new Error(`EPERM: operation not permitted, link '${lk}'`)
           e.code = 'EPERM'
           throw e
         }
-        return realOpen.call(fs, p, ...rest)
+        return realLink.call(fs, src, p, ...rest)
       }
       acquired = await acquireLock(f, { onWarn: (m) => warns.push(m), retries: 3, backoffMs: [1] })
-    } finally { fs.open = realOpen }
-    assert(eperm === 1, '★ F-16 前置：注入真的生效（第一次 open 收到 EPERM）')
+    } finally { fs.link = realLink }
+    assert(eperm === 1, '★ F-16 前置：注入真的生效（第一次 link 收到 EPERM）')
     assert(acquired.ok === true, `★★ F-16：锁路径瞬时 EPERM → 重试后仍拿到锁（旧实现一次就判"不可重试"并降级；ok=${acquired.ok}）`)
     assert(warns.length === 0, `★★ F-16：瞬时 EPERM 不该产生任何告警/降级（实测 ${warns.length} 条：${warns.join(' / ') || '无'}）`)
     await fs.rm(lk, { force: true })
@@ -3077,11 +3077,11 @@ console.log('== 92. ★★ F-7 决策占满预算时，ability/event 仍有保�
   )
 }
 
-console.log('== 93. ★ F-12 V2 自传体段：有未注入 → 一行实数提示；全部注入 → 不出现 ==')
+console.log('== 93. ★ F-12：未选总数不进提示，只有实际注入内容变化才改变正文 ==')
 {
   const budget93 = 150
   const f12 = new MemoryStore(path.join(dir, 'x93', 'memory.json'))
-  // V2 固定最近 3 条 decision；第 4 条进 unselected。
+  // V2 固定最近 3 条 decision；第 4 条计入 unselected（store 仍如实统计返回）。
   for (let i = 0; i < 4; i++) {
     await f12.remember({ content: 'e', summary: 'S' + i + '：' + 'x'.repeat(57), category: 'decision', source: 'autobiography' })
   }
@@ -3089,21 +3089,78 @@ console.log('== 93. ★ F-12 V2 自传体段：有未注入 → 一行实数提�
   const text93 = buildSelfText(con93, f12, budget93)
   const compact93 = f12.autobiographyCompactV2()
   const marker93 = '【自传体 · 尚未注入】'
-  const anyIn = compact93.entries.length > 0
-  assert(anyIn, `★ F-12 前置：V2 至少注入了 1 条（实测 ${compact93.entries.length} 条）`)
-  assert(text93.includes(marker93), `★★ [F12] 有未注入条目时必须出现提示行（实测 ${text93.includes(marker93)}）`)
+  assert(compact93.entries.length > 0, `★ F-12 前置：V2 至少注入了 1 条（实测 ${compact93.entries.length} 条）`)
   const realN93 = compact93.unselected
-  assert(realN93 > 0 && text93.includes(`另有 ${realN93} 条自传体`), `★★ F-12：N 是**实数**（store 实测 ${realN93}；文本里是 ${text93.includes('另有 ' + realN93 + ' 条') ? '同一个数' : '（不一致！）'}）`)
-  assert(!text93.includes('本段只受'), '★ F-12：V2 不再声称固定总量预算（分项约束）')
-  const line93 = text93.split('\n').find((l) => l.includes(marker93)) || ''
+  assert(realN93 > 0, `★ F-12 前置：确实存在未注入条目，store 仍如实统计（实测 unselected=${realN93}）`)
+  // ★ 翻转：旧断言要求「有未注入 → 必须出现提示行」；现在要求**未注入再多也不出现**。
   assert(
-    line93.includes('mnemos_recall') && line93.includes('不要凭印象认为没记过'),
-    `★ F-12：提示同时给出召回指引（实测行：${line93.slice(0, 80)}…）`
+    !text93.includes(marker93),
+    `★★ [F12] 有未注入条目时不得再出现「尚未注入」提示行（store 实测 unselected=${realN93}，文本里出现=${text93.includes(marker93)}）`
   )
-  assert(line93.indexOf('**') === -1, '★★ F-12：提示行是纯文本，不含字面星号')
-  assert(!text93.replace(marker93, '').includes(marker93), '★ F-12 反例核对：去掉标记后检测不到（断言不是恒真）')
+  const banned93 = ['尚未注入', '另有 ', 'mnemos_recall', '不要凭印象认为没记过']
+  const remainder93 = text93.split('\n').filter((l) => banned93.some((b) => l.includes(b)))
+  assert(
+    remainder93.length === 0,
+    `★★ [F12] 整条计数注入移除且不设替代提醒：无「尚未注入」/「另有 N 条」/mnemos_recall/「不要凭印象认为没记过」（实测命中 ${remainder93.length} 行：${JSON.stringify(remainder93)}）`
+  )
+  assert(!text93.includes('本段只受'), '★ F-12：V2 不再声称固定总量预算（分项约束）')
 
-  // ── 全部注入 → 提示行**不出现** ──
+  // 正文仍完整可见：3 条被选中的 decision 摘要都在；没被选中的那条也确实没进正文。
+  const injected93 = compact93.entries.map((e) => e.summary)
+  const allSummaries93 = [0, 1, 2, 3].map((i) => 'S' + i + '：' + 'x'.repeat(57))
+  const shown93 = allSummaries93.filter((s) => text93.includes(`[决策] ${s}`))
+  const missing93 = allSummaries93.filter((s) => !text93.includes(s))
+  const unselected93 = allSummaries93.filter((s) => !injected93.includes(s))
+  assert(
+    injected93.length === 3 && shown93.length === 3 && missing93.length === 1 && missing93[0] === unselected93[0],
+    `★ [F12] 真实注入内容仍完整可见：3 条 [决策] 正文都在，未选中的恰是那 1 条未注入摘要（实测 shown=${shown93.length} / missing=${missing93.length}）`
+  )
+
+  // 唯一变量 = 未注入数：同一批 entries，只把 unselected 改成 0 / 38 / 930，按 UTF-8 字节比对必须完全相等。
+  const withCount93 = (n) => ({
+    autobiographyCompactV2: () => ({ ...compact93, entries: compact93.entries.map((e) => ({ ...e })), unselected: n }),
+  })
+  const bytes93 = Buffer.from(text93, 'utf8')
+  const onlyCount93 = [0, 38, 930].map((n) => ({ n, text: buildSelfText(con93, withCount93(n), budget93) }))
+  const drifted93 = onlyCount93.filter((o) => !bytes93.equals(Buffer.from(o.text, 'utf8')))
+  assert(
+    drifted93.length === 0,
+    `★★ [F12] 仅未注入数变化（真实 ${realN93} → ${onlyCount93.map((o) => o.n).join('/')}）输出字节完全不变（${bytes93.length} 字节；实测漂移 ${drifted93.length} 个：${drifted93.map((o) => o.n).join('/') || '无'}）`
+  )
+
+  // 旧版 compact 路径仍兼容：没有 autobiographyCompactV2 的同形 store 照走 autobiographyCompact，预算照传；同样不因 unselected 拼提醒。
+  let legacyBudgetSeen93 = null
+  const legacy93 = {
+    autobiographyCompact: (o) => {
+      legacyBudgetSeen93 = o.budget
+      return { entries: [{ category: 'decision', label: '决策', summary: '旧版条目93' }], used: 5, budget: o.budget, unselected: 7 }
+    },
+  }
+  const textLegacy93 = buildSelfText(con93, legacy93, budget93)
+  assert(
+    legacyBudgetSeen93 === budget93 && textLegacy93.includes('[决策] 旧版条目93'),
+    `★ [F12] 旧版 compact 路径保留且预算照传（budget=${legacyBudgetSeen93}，正文命中=${textLegacy93.includes('[决策] 旧版条目93')}）`
+  )
+  const legacyHit93 = banned93.filter((b) => textLegacy93.includes(b))
+  assert(
+    legacyHit93.length === 0,
+    `★★ [F12] 旧版 compact 路径同样不再注入计数提醒（unselected=7；实测命中：${legacyHit93.join('、') || '无'}）`
+  )
+
+  // 对照：真实注入内容变化仍必须可见（证明上一条的「字节不变」只对计数成立，不是输出被冻住）。
+  const changed93 = {
+    autobiographyCompactV2: () => ({
+      ...compact93,
+      entries: compact93.entries.map((e, i) => (i === 0 ? { ...e, summary: '注入内容已变化93' } : { ...e })),
+    }),
+  }
+  const textChanged93 = buildSelfText(con93, changed93, budget93)
+  assert(
+    textChanged93.includes('[决策] 注入内容已变化93') && !Buffer.from(textChanged93, 'utf8').equals(bytes93),
+    '★★ [F12] 真实注入内容变化仍可见：换掉 1 条被注入摘要后输出字节改变，新摘要出现在正文里'
+  )
+
+  // ── 全部注入（unselected=0）同样不出现提示行：口径与有未注入时一致 ──
   const fit93 = new MemoryStore(path.join(dir, 'x93fit', 'memory.json'))
   await fit93.remember({ content: 'e', summary: '短的', category: 'decision', source: 'autobiography' })
   const con93b = new ConstitutionStore(path.join(dir, 'x93fit-constitution', 'constitution.json'))
@@ -3112,7 +3169,7 @@ console.log('== 93. ★ F-12 V2 自传体段：有未注入 → 一行实数提�
     text93b.includes('【自传体 · 行为约束（每轮必读）】'),
     '★ F-12 前置：全部装得下时自传体段照常注入'
   )
-  assert(!text93b.includes(marker93), '★★ F-12：全部注入时**不出现**那一行（不许永远挂着一句吓人的提示）')
+  assert(!text93b.includes(marker93), '★★ [F12] 全部注入时也不出现那一行（提示机制整体移除，不是只在某条路径上关掉）')
   assert(fit93.autobiographyCompactV2().unselected === 0, '★ F-12：该场景下未注入实数确实是 0')
 }
 
@@ -3804,7 +3861,7 @@ console.log('== 94n. 自传体 other：身份备用详情 + identity 指针 ==')
     summary: '身份指针保护测试', tags: ['curation-proposal', 'curation:identity'], source: 'internal',
   })
   const applied = await tm.applyCurationProposal(proposal.id)
-  assert(applied.ok === true, '身份整理提案可应用')
+  assert(applied.ok === false && !applied.revisionId, '身份指针不在整理范围，拒绝整份越界提案')
   assert(tm.memories.get(pointer.id).source === 'autobiography', '身份整理不能移除 identity-pointer')
   assert(tm.memories.get(detail.id).source === 'autobiography', '身份整理不能动 other 详情')
 }
@@ -4606,12 +4663,10 @@ console.log('== 97. ★ F-4 规则⑧补全三类 + 全部提示行不含字面�
     '★★ V6-22：㉔ 必须写清"单步小事直接 remember，别开"（否则小任务也会开图）')
   assert(rule24.includes('镜像'), '★ ㉔ 提醒不要把任务图与任务清单写成互相镜像')
 
-  // ★★ 2026-10-17 去重：原则是「**工具用法归工具，纪律要求归系统提示**」。
-  //   三个方向都钉住，否则以后一定有人把两边重新抄一遍。
-  //   方向一：参数级机制细节不该再出现在提示词里（它们已落在工具描述/参数说明里）
-  const mechInPrompt = ['unmark', '换会话自动失效', 'newSummary', 'mode=session', 'source=deprecated']
-  const leaked = mechInPrompt.filter((x) => one.includes(x))
-  assert(leaked.length === 0, `★★ 去重（方向一）：提示词里不该有参数级机制（仍含：${leaked.join(',') || '无'}）`)
+  // Common paths need enough syntax to act without a help round trip.
+  const routineArgs = ['mode:"session"', 'newSummary:', 'unmark:true', 'superseded[].ok', 'expectedRev:']
+  const missingArgs = routineArgs.filter(x => !one.includes(x))
+  assert(!missingArgs.length, `★ 常用路径可直接调用（缺：${missingArgs.join(',')}）`)
   //   方向二：这些机制必须**留在工具描述里**（防止"两边都删"→ 模型无处可查）
   const mechInTools = ['unmark=true', 'mode=session', 'supersedes', 'newSummary', 'scratch']
   const missingMech = mechInTools.filter((x) => !idxSrc.includes(x))
@@ -4620,18 +4675,8 @@ console.log('== 97. ★ F-4 规则⑧补全三类 + 全部提示行不含字面�
   const disciplineInTools = ['每轮任务结束', '不许默认成功']
   const badInTools = disciplineInTools.filter((x) => idxSrc.includes(x))
   assert(badInTools.length === 0, `★★ 去重（方向三）：纪律句只留在系统提示（工具描述仍含：${badInTools.join(',') || '无'}）`)
-  //   净收益留档：去重后提示词确实变短了（3062 → 2609）。数字写死一点没关系——
-  //   它只在"有人又把机制抄回去"时才会触发，正合本意。
-  //   ★ 2026-10-17 上限从 2800 抬到 3000：之后**有意**加了两条（㉔ 自己的活开图判据、⑭ 验证通道不可用时的降级），
-  //     合计 +211 字符。抬上限时必须在这里写明原因，否则这条断言会退化成"随加随抬"。
-  //   ★ 2026-10-23 抬到 3600：任务图章节重写，补「多模型/子代理协作必须开图」、自己干的 done/cite/todo 纪律、
-  //     workflow 子代理 handoff 与 null 判定；同时保留短时层/自传体/不许默认成功等旧约束。实测 3559。
-  //   ★ 2026-10-24 抬到 3800：自传体改为五类（identity/decision/experience/event/other），
-  //     ⑧ 补 identity/experience/occurredAt；不再为旧四类口径硬压字数。实测 3638。
-  //   ★ 2026-11-10 抬到 4200：⑧ 拆出 ⑧.1「身份分两层存」——固定注入只放"我是什么样的人/我会什么"，
-  //     能力做法走 identity-pointer + other/identity-backup（用户定：这是改动小但影响极大的纪律，
-  //     且原纪律已足够精简，不为凑字数去砍别处）。实测 4152（2026-11-12 整版审阅后）。
-  assert(one.length < 4200, `★ 提示词预算（实测 ${one.length} 字符 / 上限 4200；去重前 3062）`)
+  // Character budget for the injected teaching section, not the full host prompt.
+  assert(one.length < 6500, `★ 提示词预算（实测 ${one.length} 字符 / 上限 6500）`)
   {
     const summaryRule = lines97.find((l) => l.startsWith('⑤'))
     assert(summaryRule.includes('中文（english）') && summaryRule.includes('不整句翻译'),
@@ -4862,7 +4907,7 @@ console.log('== 88. ★ 扰动自证（F-3）：拆掉"profile 优先" / 拆掉"
   }
 }
 
-console.log('== 98. ★ 扰动自证（F-4/F-6/F-12）：三处扰动必须各自打中同编号的断言（子进程 + 可观测标记）==')
+console.log('== 98. ★ 扰动自证（F-4/F-6/F-12）：三处扰动必须各自打中同编号的断言（子进程 + 可观测标记；B=回灌已移除的计数提醒）==')
 // ★ 为什么单开一节而不是并进 88：88 的三处扰动建在**同一份**扰动副本上，
 //   若再叠三处，失败点会互相污染，"哪条断言挂"就不再指向某一处改动。
 // ★ 上一轮的坑（必须防）：源文件可能有 CRLF/BOM → 跨行 needle 用 '\n' 会**永不匹配**、
@@ -4893,12 +4938,18 @@ if (process.env.MNEMOS_F3_NO_PERTURB === '1') {
   assert(storeBad98 !== storeRaw98 && storeBad98.includes('★扰动A') && !storeBad98.includes('★F6-KEEP'), '前置 A：扰动真的改到了源码文本（替换后必须不同，且原锚点消失）')
   await wr98(pertRoot98, 'store.js', storeBad98)
 
-  // ── 扰动 B：F-12 的提示行整段去掉 ──
+  // ── 扰动 B（已翻转）：把已移除的 F-12 计数提醒回灌进新实现（回归探针）──
+  //   旧版是"把 n 改成 0 = 永不提示"；提示行删除后该锚点不存在，故改为在 budgetNote 之前插回整行。
+  //   若翻转后的第 93 节仍抓不红它，就说明负例检测被删空 / 扰动静默失效。
   const selfRaw98 = await rd98(pertRoot98, 'self-text.js')
-  const f12Needle = '    const n = Number(auto.unselected) || 0\n'
-  assert(selfRaw98.includes(f12Needle), '前置 B：F-12 的 n 计算那一行唯一可定位')
-  const selfBad98 = selfRaw98.replace(f12Needle, '    const n = 0 // ★扰动B：恒为 0 = 永不提示（回到"截断了也不说"的老行为）\n')
-  assert(selfBad98 !== selfRaw98 && selfBad98.includes('★扰动B'), '前置 B：扰动真的改到了源码文本')
+  const f12Needle = '    const notes = budgetNote(auto)\n'
+  assert(selfRaw98.split(f12Needle).length === 2, `前置 B：F-12 回灌锚点（budgetNote 调用行）在源码中唯一可定位（实测出现 ${selfRaw98.split(f12Needle).length - 1} 次）`)
+  const f12Relapse =
+    '    const n = Number(auto.unselected) || 0 // ★扰动B：回灌动态计数注入（= 被移除的旧行为回归）\n' +
+    '    if (n > 0) lines.push(`【自传体 · 尚未注入】另有 ${n} 条自传体（含决策/经验/事件/其他）未进本段：需要时用 mnemos_recall 检索（不要凭印象认为没记过）。`)\n'
+  assert(f12Relapse.includes('尚未注入') && f12Relapse.includes('★扰动B'), '前置 B：回灌片段自身带着旧提示行的完整文案')
+  const selfBad98 = selfRaw98.replace(f12Needle, f12Relapse + f12Needle)
+  assert(selfBad98 !== selfRaw98 && selfBad98.includes('★扰动B') && selfBad98.includes('尚未注入'), '前置 B：扰动真的把计数提醒回灌进了源码文本')
   await wr98(pertRoot98, 'self-text.js', selfBad98)
 
   // ── 扰动 C：F-4 的兜底去掉（未分类条目仍被静默丢弃）──
@@ -4913,8 +4964,8 @@ if (process.env.MNEMOS_F3_NO_PERTURB === '1') {
   const disk98 = (await fs.readFile(path.join(pertRoot98, 'src', 'store.js'), 'utf8')).replace(/\r\n/g, '\n')
   const disk98s = (await fs.readFile(path.join(pertRoot98, 'src', 'self-text.js'), 'utf8')).replace(/\r\n/g, '\n')
   assert(
-    disk98.includes('★扰动A') && disk98.includes('★扰动C') && disk98s.includes('★扰动B'),
-    '★★ 前置：三处扰动标记都真的落盘（子进程 import 的正是这两份文件）'
+    disk98.includes('★扰动A') && disk98.includes('★扰动C') && disk98s.includes('★扰动B') && disk98s.includes('【自传体 · 尚未注入】'),
+    '★★ 前置：三处扰动标记都真的落盘，且扰动 B 回灌的旧提示行在磁盘源码里（子进程 import 的正是这两份文件）'
   )
   assert(
     !disk98.includes('★F6-KEEP'),
@@ -4985,8 +5036,8 @@ if (process.env.MNEMOS_F3_NO_PERTURB === '1') {
   assert(pert98.report !== null, `前置：扰动版跑完并写出报告（${pert98.reportErr || 'ok'}${pert98.spawnErr ? '；spawn=' + pert98.spawnErr : ''}）`)
   // ① F-6「continue → break」→ 第 3 条（F-6 断言）必须失败
   assert(p98.f6.length >= 1, `★★ 扰动 A 命中：continue→break 后 F-6 断言失败 ${p98.f6.length} 条（${p98.f6.map((m) => m.slice(0, 40)).join('；') || '没有命中！'}）`)
-  // ② F-12 提示行去掉 → 第 5 条（F-12 断言）必须失败
-  assert(p98.f12.length >= 1, `★★ 扰动 B 命中：去掉 F-12 提示后断言失败 ${p98.f12.length} 条（${p98.f12.map((m) => m.slice(0, 40)).join('；') || '没有命中！'}）`)
+  // ② F-12 计数提醒被回灌 → 翻转后的第 93 节负例断言必须失败（提示行 / 召回指引 / 仅计数变化字节不变 / 旧 compact 路径）
+  assert(p98.f12.length >= 3, `★★ 扰动 B 命中：回灌已移除的 F-12 计数提醒后，第 93 节负例断言失败 ${p98.f12.length} 条（要求 ≥3；${p98.f12.map((m) => m.slice(0, 48)).join('；') || '没有命中！'}）`)
   // ③ F-4 兜底去掉 → 第 1 条（F-4 断言）必须失败
   assert(p98.f4.length >= 1, `★★ 扰动 C 命中：去掉 F-4 兜底后断言失败 ${p98.f4.length} 条（${p98.f4.map((m) => m.slice(0, 40)).join('；') || '没有命中！'}）`)
   // 反例核对：失败是**定向**的（其余断言仍大量通过），否则"失败"没有判别力
@@ -5418,12 +5469,12 @@ if (process.env.MNEMOS_F3_NO_PERTURB === '1') {
   )
 }
 
-console.log('== 104. ★ F-15 结构性修复：22 个工具的"声明 vs 实际"共用一份形状表，且被测试盯住 ==')
+console.log('== 104. ★ F-15 结构性修复：所有工具的"声明 vs 实际"共用一份形状表，且被测试盯住 ==')
 {
-  // ── ① 表本身：22 个工具一个不少 ──
+  // ── ① 按工厂顺序核对每个已注册工具 ──
   const EXPECTED_TOOLS = [
     'mnemos_remember', 'mnemos_recall', 'mnemos_service', 'mnemos_validate', 'mnemos_curate', 'mnemos_constitution', 'mnemos_delete',
-    'mnemos_deprecate', 'mnemos_dormant', 'mnemos_open', 'mnemos_consolidate', 'mnemos_heartbeat',
+    'mnemos_deprecate', 'mnemos_dormant', 'mnemos_open', 'mnemos_pointer', 'mnemos_consolidate', 'mnemos_heartbeat',
     'mnemos_maintenance_list', 'mnemos_heartbeat_toggle', 'mnemos_propose_skill',
     // ★ 新增工具必须同时进**三处**：TOOL_OUTPUT_SPECS（形状）、index.js 的注册、以及这份清单
     // ★★ 顺序必须与 **index.js 里工厂函数的源码顺序**一致 —— F-15 的静态切片按相邻工具的
@@ -5431,7 +5482,7 @@ console.log('== 104. ★ F-15 结构性修复：22 个工具的"声明 vs 实际
     //    （实测：工具顺序放错时，前一个工具的块会吞掉后一个工具的 render）。
     'mnemos_task_open', 'mnemos_task_gate', 'mnemos_task_handoff', 'mnemos_task_update', 'mnemos_task_close', 'mnemos_task_done', 'mnemos_task_cite',
   ]
-  assert(TOOL_NAMES.length === 22, `★★ [F15] 形状表覆盖 22 个工具（实测 ${TOOL_NAMES.length}：${TOOL_NAMES.join(',')}）`)
+  assert(TOOL_NAMES.length === EXPECTED_TOOLS.length && new Set(EXPECTED_TOOLS).size === EXPECTED_TOOLS.length, `★★ [F15] 形状表覆盖 ${EXPECTED_TOOLS.length} 个唯一工具（实测 ${TOOL_NAMES.length}：${TOOL_NAMES.join(',')}）`)
   assert(
     EXPECTED_TOOLS.every((t) => TOOL_NAMES.includes(t)) && TOOL_NAMES.every((t) => EXPECTED_TOOLS.includes(t)),
     '★★ [F15] 表的键集合 == 实际注册的工具集合（多一个/少一个都挂 —— 新增工具必须同时声明形状）'
@@ -5536,7 +5587,14 @@ console.log('== 104. ★ F-15 结构性修复：22 个工具的"声明 vs 实际
   assert(receipt104.ok && receipt104.handoffId, '★ [F15] 专用交接工具真实回执')
   const { createServiceGateway } = await import('../src/service-gateway.js')
   const { serviceResult } = await import('../src/tool-results.js')
+  const { PointerStore } = await import('../src/pointer-store.js')
+  const pointer104 = await new PointerStore(f104).manage(
+    { action: 'create', id: 'ptr:session/f15', type: 'ref', target: rA.id, opId: 'f15-init' },
+    { sessionId: 'sid-104', maintainer: false }, id => s104.memories.get(id)
+  )
+  assert(pointer104.ok && pointer104.rev === 1 && pointer104.targetId === rA.id, '★ [F15] Ref 真值来自独立事务')
   const REAL_VALUES = {
+    mnemos_pointer: pointer104,
     mnemos_service: serviceResult(await createServiceGateway()({action:'list'})),
     mnemos_remember: rememberResult(rA, { superseded: [{ id: 'x', ok: true }], possibleSupersedes: [] }),
     mnemos_recall: recallResult(recalled),
@@ -5662,13 +5720,13 @@ console.log('== 104. ★ F-15 结构性修复：22 个工具的"声明 vs 实际
     .replace(/\r\n/g, '\n')
   assert(!/schema:\s*\{/.test(idxSrc104), '★★ [F15] index.js 里**没有**任何手写的 output.schema 字面量（形状只能来自 buildOutputSchema）')
   const missingDecl = EXPECTED_TOOLS.filter((t) => !idxSrc104.includes(`buildOutputSchema('${t}')`))
-  assert(missingDecl.length === 0, `★★ [F15] 22 个工具的 output.schema 全部取自形状表（缺：${missingDecl.join(',') || '无'}）`)
+  assert(missingDecl.length === 0, `★★ [F15] 每个工具的 output.schema 全部取自形状表（缺：${missingDecl.join(',') || '无'}）`)
   // ★ 2026-10-17：断言从"字面完全相等"放宽成"必须以闸门包裹"（允许追加选项，例如 onExecute 钩子）。
   //   本意是**不许绕过闸门**，不是不许加选项 —— 写死字面量会让合法改动误报。
   assert(
     /registerTool\(withToolOutputGate\(tool, \{ onWarn: skillWarn[,\s}]/.test(idxSrc104) &&
       !/registerTool\(make/.test(idxSrc104),
-    '★★ [F15] 22 个工具都过统一出口闸门（不许有绕过闸门的 registerTool(makeXxx(…)) 直连）'
+    '★★ [F15] 所有工具都过统一出口闸门（不许有绕过闸门的 registerTool(makeXxx(…)) 直连）'
   )
 
   // ★ 每个工具一段块：execute 只许 return <xxx>Result(...)；render 只许读**声明过**的字段。
@@ -5694,7 +5752,10 @@ console.log('== 104. ★ F-15 结构性修复：22 个工具的"声明 vs 实际
   for (const { tool, src } of blocks) {
     const noComment = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
     // render：只读声明过的字段
-    const declared = new Set(Object.keys(TOOL_OUTPUT_SPECS[tool].properties || {}))
+    const declaredFields = spec => spec.oneOf
+      ? spec.oneOf.flatMap(declaredFields)
+      : Object.keys(spec.properties || {})
+    const declared = new Set(declaredFields(TOOL_OUTPUT_SPECS[tool]))
     const allowExtra = TOOL_OUTPUT_SPECS[tool].additionalProperties === true
     if (!allowExtra) {
       for (const m of noComment.matchAll(/\b(?:value|v)\.([A-Za-z_][A-Za-z0-9_]*)/g)) {

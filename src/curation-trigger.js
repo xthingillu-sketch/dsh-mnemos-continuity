@@ -7,12 +7,11 @@
  */
 
 import { readFile } from 'node:fs/promises'
-import { acquireLock, releaseLock, atomicWriteFile } from './store-lock.js'
+import { acquireLock, assertLockHeld, releaseLock, atomicWriteFile } from './store-lock.js'
 import {
   identityKindOf, identityBudgetOf, isIdentityPointer,
   autobiographyCategoryOf,
-  DEFAULT_IDENTITY_PORTRAIT_BUDGET,
-  DEFAULT_IDENTITY_RULE_BUDGET,
+  IDENTITY_KIND_PORTRAIT, IDENTITY_KIND_RULE,
 } from './store.js'
 
 const DAY = 24 * 3600 * 1000
@@ -57,14 +56,15 @@ export function evaluateCurationDue(store, {
     if (!m || m.supersededBy || m.source !== 'autobiography' || m.identityStatus !== 'candidate' ||
         autobiographyCategoryOf(m) !== 'identity' || isIdentityPointer(m)) return false
     const kind = identityKindOf(m)
-    return identityBudget != null ? coreChars >= identityBudget : (used.get(kind) || 0) + chars(m) > identityBudgetOf(kind)
+    return identityBudget != null ? coreChars >= identityBudget : (used.get(kind) || 0) + chars(m) > identityBudgetOf(kind, store.identityConfig)
   })
   // A revision already considered the previous pressure. It did not promote or remove candidates.
   const pending = candidates.filter(m => !last || m.createdAt > last)
   const oldest = pending.reduce((min,m) => Math.min(min, m.createdAt || now), now)
   const candidateAgeDays = Math.floor((now - oldest) / DAY)
   const cooled = !last || now - last >= Math.max(1, identityCooldownHours) * 3600000
-  const budget = identityBudget ?? DEFAULT_IDENTITY_PORTRAIT_BUDGET + DEFAULT_IDENTITY_RULE_BUDGET
+  const budget = identityBudget ?? (identityBudgetOf(IDENTITY_KIND_PORTRAIT, store.identityConfig) +
+    identityBudgetOf(IDENTITY_KIND_RULE, store.identityConfig))
   const metrics = { coreChars, identityBudget:budget, candidates:candidates.length, pending:pending.length, oldestCandidateAgeDays:candidateAgeDays }
   if (cooled && pending.length && (pending.length >= identityCandidateTrigger || candidateAgeDays > identityFallbackDays)) {
     return { due:true, action:'identity', reason:`同层容量不足，未处理候选 ${pending.length} 条，最老 ${candidateAgeDays} 天`, metrics }
@@ -96,17 +96,25 @@ export function evaluateCurationDue(store, {
 }
 
 // Reserve before dispatch. A crash after reservation delays retry rather than duplicating the task.
-export async function reserveIdentityAttempt(dataFile, hours = 24, now = Date.now()) {
-  const file = dataFile + '.identity-dispatch.json'
+export function reserveIdentityAttempt(dataFile, hours = 24, now = Date.now()) {
+  return reserveAttempt(dataFile + '.identity-dispatch.json', Math.max(1, Number(hours)) * 3600000, now)
+}
+
+export function reserveExperienceAttempt(dataFile, days = 7, now = Date.now()) {
+  return reserveAttempt(dataFile + '.experience-dispatch.json', Math.max(1, Number(days)) * DAY, now)
+}
+
+async function reserveAttempt(file, cooldown, now) {
+  if (!Number.isFinite(cooldown) || !Number.isSafeInteger(now) || now < 1) throw Error('INVALID_DISPATCH_TIME')
   const lock = await acquireLock(file)
-  if (!lock.ok) return false
+  if (!lock.ok) throw Error('DISPATCH_LOCK_UNAVAILABLE')
   try {
     let last = 0
     try { last = JSON.parse(await readFile(file, 'utf8')).at }
     catch (e) { if (e.code !== 'ENOENT') throw e }
-    if (!Number.isSafeInteger(last) || last < 0) throw Error('INVALID_IDENTITY_DISPATCH_TIME')
-    if (last && now - last < Math.max(1, hours) * 3600000) return false
-    await atomicWriteFile(file, JSON.stringify({at:now}))
+    if (!Number.isSafeInteger(last) || last < 0) throw Error('INVALID_DISPATCH_TIME')
+    if (last && now - last < cooldown) return false
+    await atomicWriteFile(file, JSON.stringify({at:now}), () => assertLockHeld(lock))
     return true
-  } finally { await releaseLock(file) }
+  } finally { await releaseLock(file, lock) }
 }

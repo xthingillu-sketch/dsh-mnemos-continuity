@@ -30,13 +30,13 @@ function index(){
 }
 function page(rows,offset){
   const items=rows.slice(offset,offset+8).map(({topic,title})=>({topic,title}))
-  return {ok:true,items,...(offset+8<rows.length?{nextOffset:offset+8}:{}),...(!items.length?{reason:'无匹配。缩短关键词，或只传 action:help 查看分类。'}:{})}
+  return {ok:true,items,...(offset+8<rows.length?{nextOffset:offset+8}:{}),...(!items.length?{reason:rows.length?'已到目录末尾。':'无匹配。缩短关键词，或只传 action:help 查看分类。'}:{})}
 }
 export function help(input){
   const {topic,query,offset=0}=input
   if(Object.keys(input).some(k=>!['action','topic','query','offset'].includes(k))||!Number.isSafeInteger(offset)||offset<0||
      topic!==undefined&&(typeof topic!=='string'||!/^[a-z0-9_.-]{1,80}$/.test(topic))||
-     query!==undefined&&(typeof query!=='string'||!query.trim()||query.length>128))return fail('INVALID_INPUT','help 只接受 topic、query 和目录 offset。')
+     query!==undefined&&(typeof query!=='string'||!query.trim()||query.length>128))return fail('INVALID_INPUT','help 只接受 topic（小写英文、数字、点、横线或下划线，1–80）、非空 query（≤128）和目录 offset（非负整数）。')
   try{
     const {groups,entries,aliases}=index()
     const key=groups.has(topic)?topic:aliases.get(topic)??topic,leaf=entries.get(key)
@@ -44,16 +44,24 @@ export function help(input){
       if(query!==undefined||offset!==0)return fail('INVALID_INPUT','精确读取只传 topic。')
       return {ok:true,result:{topic:key,title:leaf.title,text:leaf.text}}
     }
-    if(topic!==undefined&&!groups.has(topic))return fail('UNKNOWN_TOPIC','主题不存在。用 query 查关键词，或省略 topic 查看目录。')
+    if(topic!==undefined&&!groups.has(topic)){
+      const options=aliases.get(topic)===null?[...entries.keys()].filter(k=>k.endsWith("."+topic)):[]
+      return fail('UNKNOWN_TOPIC',options.length?'短名有歧义，请指定 '+options.join(' 或 '):'主题不存在。用 query 查关键词，或省略 topic 查看目录。')
+    }
     if(topic===undefined&&query===undefined)return page([...groups.values()],offset)
-    const words=query?.trim().toLowerCase().split(/\s+/)??[]
+    // Normalize only discovery text. Never rewrite a topic, tool argument, or pointer.
+    const normalized=query?.toLowerCase().replace(/[，。！？、；,?!;]+/gu," ").trim()
+      .replace(/^(?:请问|我想|如何|怎样|怎么|请帮我)+\s*/u,"")
+    const words=normalized?.split(/\s+/).filter(Boolean)??[]
+    if(query!==undefined&&!words.length)return page([],offset)
     const matches=[]
     for(const row of entries.values()){
       if(topic&&row.group!==topic)continue
       const fields=[row.topic,row.title,row.keys,row.text].map(x=>x.toLowerCase())
       const ranks=words.map(w=>fields.findIndex(x=>x.includes(w)))
       if(ranks.includes(-1))continue
-      const score=ranks.reduce((sum,n)=>sum+4-n,0)+(aliases.get(query)===row.topic?20:0)
+      const exact=words.length===1&&fields[2].split(/\s+/).includes(words[0])
+      const score=ranks.reduce((sum,n)=>sum+4-n,0)+(aliases.get(query)===row.topic?20:0)+(exact?4:0)
       matches.push({topic:row.topic,title:row.title,score})
     }
     matches.sort((a,b)=>b.score-a.score);return page(matches,offset)

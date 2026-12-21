@@ -7,7 +7,7 @@ export async function finishIsolatedStream(iterator, aborted) {
   } catch { return false }
 }
 
-export async function readIsolatedJSON(llm, { provider, model }, text, { signal, maxChars = 24000 }) {
+export async function readIsolatedJSON(llm, { provider, model }, text, { signal, maxChars = 24000, parse = JSON.parse }) {
   if (!provider || !model || typeof llm?.stream !== 'function') throw new Error('ISOLATED_ROUTE_UNAVAILABLE')
   signal.throwIfAborted()
   let iterator, onAbort, aborted, answer = ''
@@ -27,7 +27,7 @@ export async function readIsolatedJSON(llm, { provider, model }, text, { signal,
         if (answer.length > maxChars) throw new Error('ISOLATED_RESPONSE_TOO_LARGE')
       } else if (chunk.type === 'finish') {
         if (chunk.reason?.kind !== 'stop') break
-        return JSON.parse(answer)
+        return parse(answer)
       }
     }
     signal.throwIfAborted()

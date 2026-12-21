@@ -1,4 +1,4 @@
-# Mnemos (v1.8.0)
+# Mnemos (v1.8.3)
 
 **In Mnemos, the model is the reasoning component. The system that uses it carries the identity.**
 
@@ -10,9 +10,23 @@ Mnemos is a DeepSeek Harness plugin. It keeps working agreements, evidence, task
 
 [中文](README.md) · [Install and back up](INSTALL.md) · [Release notes](RELEASE.md)
 
+## What changes when upgrading from 1.8.0?
+
+Keep a stable [Ref](docs/pointers.md) for the current procedure, use a [Map](docs/maps.md) when several lists change independently, or reply in a [task discussion](docs/task-logs.md). A pinned revision fixes the reference, not a copy of the record. Existing memory UUIDs still work.
+
+**Check who shares the store before upgrading.** Every identified session using that store can change global pointers, including identity targets. Earlier global allowlists and per-key grants no longer restrict those writes. New session pointers have read-only sharing addresses. New discussions are readable across the store, but only eligible participants can append. Older private entries retain their previous visibility.
+
+Stop all writers and back up the entire data set, including SQLite sidecars, journals and the attachment guard. Creating a global Map can upgrade a v1 pointer store to v2. Creating a session Ref or Map can upgrade it to v3. New discussions use log format v2. Older clients may reject these formats. Keep current UUIDs and a complete backup before downgrading. Pointer and discussion features require `node:sqlite` and local hard-link support.
+
+[Save and attach](docs/attachments.md) is recoverable, not atomic. If a combined request was interrupted, check the record and the address. Retry only in the original session, with the original operation ID and arguments. Do not issue a separate update while the outcome is unknown.
+
+Routine calls now include examples in the fixed prompt. For detailed help, pass `{"action":"help","topic":"mnemos_validate"}` to `mnemos_service`. A completed assessment is not independent verification of an external fact. Check `applied` for curation and `skipped` for maintenance.
+
+Curation validates changes before saving and again before applying. Invalid JSON, overlapping operations and unknown references now have distinct error codes. Automatic identity and experience dispatches have separate cooldowns that survive reloads. Delivery is not proof that a revision was applied.
+
 ## Five things to try
 
-1. **Identity pointers.** Keep a trigger, a maintenance condition and a record ID in the injected text. Open that record for the procedure; keep reports and decisions separate. A direct address avoids guessing the right keywords, not the need to check the evidence.
+1. **Identity pointers.** Keep a trigger, a maintenance condition and a stable address or record ID in the injected text. Open that record for the procedure; keep reports and decisions separate. A direct address avoids guessing the right keywords, not the need to check the evidence.
 2. **Corrections with history.** Replace an outdated decision with `supersedes` and record why. A temporary exception should not erase the standing rule.
 3. **Task graphs and review.** Link milestones, evidence and signed handoffs. A required review must pass before normal closure. A reviewer can still be wrong.
 4. **Service gateway.** Discover operations by purpose, import selected schemas, then check account and target permissions. Combine recurring read-only requests into reviewed recipes.
