@@ -177,6 +177,29 @@ test('intent snippets are not crowded out by earlier title matches', async () =>
   assert.doesNotMatch(result.items[0].fragment, /视频配音/)
 })
 
+
+test('reset fences pending and queued hints in just the reset session', async t => {
+  const state = new FanSearchState()
+  const jobs = [], delivery = createFansearchDelivery({ mode: "mechanical", state,
+    search: () => { const job = Promise.withResolvers(); jobs.push(job); return job.promise } })
+  t.after(delivery.dispose)
+  for (const sid of ["old", "ready", "unrelated"]) {
+    prime(state, sid); state.onUser(sid,"old text"); delivery.start(exec(sid))
+  }
+  await tick(); assert.equal(jobs.length,3)
+  jobs[1].resolve(found("mechanical","before")); jobs[2].resolve(found("mechanical","untouched"))
+  await tick()
+  delivery.reset("ready"); delivery.reset("old")
+  assert.equal(state.userIntentFor("old"),"")
+  assert.equal(delivery.attach(exec("ready"), result, accept),accept)
+  assert.match(delivery.attach(exec("unrelated"), result, accept).content[1].text,/untouched/)
+  prime(state,"old",2); delivery.start(exec("old")); await tick(); assert.equal(jobs.length,4)
+  jobs[0].resolve(found("mechanical","outdated")); await tick()
+  assert.equal(delivery.attach(exec("old"), result, accept),accept)
+  prime(state,"old",3); delivery.start(exec("old")); await tick(); assert.equal(jobs.length,4)
+  jobs[3].resolve(found("mechanical","current")); await tick()
+  assert.match(delivery.attach(exec("old"), result, accept).content[1].text,/current/)
+})
 test('no waiting; a late hint rides a later tool result in the same session once', async t => {
   const state = new FanSearchState(); prime(state)
   const job = Promise.withResolvers(); let starts = 0

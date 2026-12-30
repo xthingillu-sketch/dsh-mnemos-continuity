@@ -77,11 +77,11 @@ export function buildSkillProposalHint({ reason, sessionId = null, seq = null } 
   return plain([
     '[失败→修好 · 值得沉淀]',
     `触发依据（客观计数）：${reason}。`,
-    '如果刚才的修法是可复用的做法，用 `mnemos_propose_skill` 把它记成任务型技能：' +
+    '可复用的修法可用 `mnemos_skill` save，单次实践写 evidence，保存待审。兼容入口 `mnemos_propose_skill`：' +
       '`counterexample` 引用刚才的失败原文并写清来源，`positiveCase` 引用修好后的做法。',
     ref
       ? `可直接引用的来源标识：${ref}（该 seq 是最后一个失败结果事件）。`
-      : '来源标识要写清会话与事件序号（形如 来源：session=... seq=...），缺了会被机械拒绝。',
+      : '来源标识要写清会话与事件序号（形如 来源：session=... seq=...），旧失败修复入口缺了会拒绝。',
     '一次性的经验写记忆就够，别建技能；每轮都要遵守的纪律型内容也不进技能库。',
   ].join('\n'))
 }

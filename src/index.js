@@ -19,6 +19,7 @@ import {accountConsent} from './account-consent.js'
 import Schema from '@deepseek-ai/schemastery'
 import os from 'node:os'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { MemoryStore, TASK_DONE_TEXT_MAX, TASK_USE_WHY_MAX, TASK_USES_MAX } from './store.js'
@@ -28,7 +29,11 @@ import { TaskLogStore } from './task-log.js'
 import { projectCollectionItem } from './pointer-map.js'
 import { ConstitutionStore } from './constitution.js'
 import { createHeartbeat, makeHeartbeatReporter } from './heartbeat.js'
-import { createSkillProvider } from './skill-provider.js'
+import { makeSkillTool } from './skill-interface.js'
+import { skillAction, openSkillRef } from './skill-body.js'
+import { skillCatalog, recordCatalogUse, auditSkillGaps } from './skill-catalog.js'
+import { submitLegacy } from './skill-compat.js'
+import { maintainSkills } from './skill-maintainer.js'
 import { buildSelfText } from './self-text.js'
 import { describeResolved, dirUnderProfile, skillsRootFor } from './paths.js'
 import { mnemosSystemPromptLines } from './system-prompt.js'
@@ -36,26 +41,13 @@ import { appendStartupLog, pickLogFile, pickLogger } from './boot-log.js'
 import { FanSearchState } from './fansearch.js'
 import { verifyMaterial } from './validation.js'
 import {reviewWithModel} from './recipe-review.js'
-import { generateCurationProposal, curationFailureCode } from './curation-material.js'
+import { runAutoCurationChannel, runManualCuration } from './curation-channel.js'
 import { createEmbeddingClient } from './embedding.js'
 import { startEmbeddingWarmup } from './embedding-index.js'
 import { createFansearchDelivery } from './fansearch-delivery.js'
 import { mountPortableOllama } from './ollama-lifecycle.js'
-import { evaluateCurationDue, reserveIdentityAttempt, reserveExperienceAttempt } from './curation-trigger.js'
-import { makeSkillUsageRecorder, usageFileFor } from './skill-usage.js'
+import { evaluateCurationDue } from './curation-trigger.js'
 import {
-  makeUserSignalRecorder,
-  makeSessionUsageTracker,
-  makeSessionOfferTracker,
-  userSignalsFileFor,
-  skillOffersFileFor,
-  sessionTasksFileFor,
-} from './user-signals.js'
-import {
-  runSkillReview,
-  createSkill,
-  reviewStateFileFor,
-  feedbackFileFor,
   resolveSkillWriteBacks,
   DEFAULT_CREATE_WRITE_BACK,
   DEFAULT_REVIEW_WRITE_BACK,
@@ -65,7 +57,6 @@ import {
 import { PROPOSE_SKILL_DESCRIPTION, renderProposeSkillResult } from './skill-propose-text.js'
 import { COUNTEREXAMPLE_PARAM_DESCRIPTION } from './skill-source-ref.js'
 import { makeUnknownToolGuide } from './tool-guidance.js'
-import { detectMissedUsage, missStateFileFor, missFileFor } from './skill-miss.js'
 import { makeStuckDetector } from './stuck-detector.js'
 import { installStreamGuard } from './stream-guard.js'
 import {liveDirectory} from './toolset.js'
@@ -76,16 +67,19 @@ import {createSocialWrites,localWrites,writeHints} from './social-write.js'
 import {localGithub,startSync} from './github.js'
 import { biliViews, loadBili } from './service-bilibili.js'
 import { createServiceGateway, serviceParameters, ollamaCatalog } from './service-gateway.js'
-import { secretBlocksFileFor } from './secret-patterns.js'
 import { memoryTrustLabel, isExternalInfoToolName } from './trust-label.js'
-import { buildCurationDispatchMessage, pickIdleCurationAgent } from './curation-dispatch.js'
 // ★ 注入消息的唯一构造点（role/id 不能靠手搓：2026-10-17 折叠提醒缺 role 把会话炸了，
 //   缺 id 又让那条会话重启后加载不了）。规则与事故记录见该文件头。
-import { buildInjectedUserMessage } from './host-message.js'
 // ★ F-15：工具返回值的**形状真相源**（声明由它生成）+ **纯构造函数**（可被单测直接喂真实输入）。
 //   本文件顶层 import 了 @deepseek-ai/schemastery，纯 node 单测跑不起来 —— 所以这两样必须住在
 //   无依赖的模块里，否则"声明 vs 实际"永远没法被测试抓住。
 import { buildOutputSchema, withToolOutputGate } from './tool-output.js'
+import { integrateActions } from './tool-actions.js'
+import { installToolPolicy, isPolicyProbe, authorizeOriginal, recheckPolicies, scopedSkillReceipt } from './tool-policy.js'
+import { createToolPresentation } from './tool-presentation.js'
+import { createWorkspaces } from './workspaces.js'
+import { createWorkContext } from './work-context.js'
+import { createWorkAgent } from './work-agent.js'
 import {
   serviceResult,
   rememberResult, recallResult, validateResult, curationResult, constitutionResult, deleteResult,
@@ -158,6 +152,15 @@ export const Config = Schema.object({
   curationEnabled: Schema.boolean().default(true).volatile().description(
     '自动身份/经验整理：默认开启；只在到期条件满足时跑独立 curator，不每轮跑'
   ),
+  curationProvider: Schema.string().default('').volatile().description(
+    '整理专用提供方；自动整理要求与 curationModel 同时填写。手动整理也优先用此路由。'
+  ),
+  curationModel: Schema.string().default('').volatile().description(
+    '整理专用模型；与 curationProvider 都空时，只有手动整理可用会话路由。只填一项则拒绝调用。'
+  ),
+  curationFailureCooldownMinutes: Schema.number().default(60).step(1).min(1).volatile().description(
+    '自动整理失败后的重试冷却（分钟）；成功应用后仍由到期条件决定下一次'
+  ),
   ollamaPortableDir: Schema.string().default('').description('可选：随宿主启停的 Windows 便携 Ollama 绝对路径；留空不启动'),
   fansearchEnabled: Schema.boolean().default(false).description(
     '联想激活总开关：工具执行后附注线索；默认关。此前漏在 Config schema 外，导致 profile 写 true 也被丢弃。'
@@ -180,7 +183,7 @@ export const Config = Schema.object({
       '目标会话没真跑 mnemos_curate 时会被心跳每 30 分钟重复注入。默认 24'
   ),
   // 辅助路由：validation 的可选 provider；留空则走父会话/主模型。
-  // 自动 curation 不再使用 aux；它把任务注入空闲会话，由该会话调用 mnemos_curate。
+  // 自动 curation 不再使用 aux，也不注入空闲会话：走独立配置的 provider/model 无工具直调，未配不发。
   auxProvider: Schema.string().default('').volatile().description(
     '辅助 provider（validation 兜底）；留空 = 走父会话/主模型'
   ),
@@ -208,29 +211,14 @@ export const Config = Schema.object({
   ),
   // ---- 技能评审（阶段 3）----
   reviewEnabled: Schema.boolean().default(true).volatile().description('是否启用技能评审心跳'),
-  // ★ F-9：这里曾经是**一个**开关（reviewWriteBack）同时管"新建"和"修改"。
-  //   按分层设计（纪律型→人管、任务型→模型管），新建任务型技能本该由模型自己管；
-  //   共用一个默认 false 的开关，等于把唯一的自动产出路径也钉在"必须人批"上。
-  //   理由见 skill-review.js 的 DEFAULT_CREATE_WRITE_BACK 注释：新建是增量、修改是退化。
-  createWriteBack: Schema.boolean().default(DEFAULT_CREATE_WRITE_BACK).volatile().description(
-    'mnemos_propose_skill 验证通过后，是否真的把新技能写进技能目录。默认 true（新建=增量，可逆）；' +
-      '设为 false 则只落 skill-proposals/ 暂存区。与 reviewWriteBack 相互独立'
-  ),
-  reviewWriteBack: Schema.boolean().default(DEFAULT_REVIEW_WRITE_BACK).volatile().description(
-    '技能评审是否真的改写**已有**技能的 SKILL.md。默认 false：只产出建议并记入 history，不改技能文件。' +
-      '（改一个已被真实使用过的技能才是高风险 —— 这才是 review 要挡的事；新建请用 createWriteBack）'
-  ),
-  maxSkills: Schema.number().default(DEFAULT_MAX_SKILLS).step(1).min(0).volatile().description(
-    '技能目录容量上限。达到后 mnemos_propose_skill 不再自动入目录，改为落 skill-proposals/ 并在回执里说明（不静默丢弃）'
-  ),
-  externalSkillWriteBack: Schema.boolean().default(DEFAULT_EXTERNAL_SKILL_WRITE_BACK).description(
-    '外部来源技能（自己搜到 / 用户提供）是否允许自动入技能目录。默认 false：一律落 skill-proposals/，' +
-      '等用户确认后再保留。只有用户显式开启（并配合 createWriteBack）才会直接写回'
-  ),
+  createWriteBack: Schema.boolean().default(DEFAULT_CREATE_WRITE_BACK).volatile().description('允许内部技能直接保存待审版；关闭时新接口不创建，旧提案仅暂存。'),
+  reviewWriteBack: Schema.boolean().default(DEFAULT_REVIEW_WRITE_BACK).volatile().description('自动评审与应用：按版转正或退回；修订只追加候选版本。关闭时暂停。'),
+  maxSkills: Schema.number().default(DEFAULT_MAX_SKILLS).step(1).min(0).volatile().description('主动投递技能数上限，不限制保存和直接引用。'),
+  externalSkillWriteBack: Schema.boolean().default(DEFAULT_EXTERNAL_SKILL_WRITE_BACK).description('旧配置兼容字段。外部改写仅暂存，保留仍需用户确认。'),
   reviewProvider: Schema.string().default('deepseek-account').volatile().description('评审用的 LLM provider'),
   reviewModel: Schema.string().default('deepseek-flash').volatile().description('评审用的模型'),
   reviewMaxPerCycle: Schema.number().default(3).step(1).min(1).volatile().description('每个周期最多评审几个技能（其余推迟到下一轮）'),
-  missMaxPerCycle: Schema.number().default(3).step(1).min(1).volatile().description('每个周期最多检查多少个会话是否漏用技能'),
+  missMaxPerCycle: Schema.number().default(3).step(1).min(1).volatile().description('维护回执最多列出几个存在未确认技能使用的已关闭任务'),
 })
 
 // summarize() 已移到 src/tool-results.js（纯构造函数，单测可 import —— index.js 有宿主依赖）。
@@ -293,22 +281,12 @@ export function makeRememberTool(store, pointerStore) {
         source: {
           type: 'string',
           enum: ['internal', 'external', 'deprecated', 'dormant', 'validation', 'autobiography'],
-          description:
-            '本条自身的来源，默认 internal。external=本条内容来自外部信息需永久标记；' +
-            'dormant=本条暂时无关【仅当前会话内降权，换会话自动失效】：只在同等相关时让位，绝不被过滤；' +
-            '给**已有**记忆加这个标记请用 mnemos_dormant。' +
-            'validation=隔离验证结果；autobiography=自传体（永久层）。' +
-            '注意：若你想表达「某条旧记忆已被证伪」，不要用 deprecated（那会让本条自己也被召回过滤掉），' +
-            '而应把旧记忆的 id 填进 supersedes。',
+          description: '默认 internal；外部永久标 external。新条 dormant 仅当前会话降权。纠错填 supersedes，不把新条标 deprecated。',
         },
         category: {
           type: 'string',
           enum: ['identity', 'decision', 'experience', 'event', 'other'],
-          description:
-            '仅 source=autobiography 时使用：identity=身份、decision=决策、experience=经验、event=事件、' +
-            'other=其他/身份备件。备件加 identity-backup，写查找、操作、记录、维护和验证方法；具体细节另存。' +
-            '身份指针用 identity + identity-pointer 标签，summary 写触发条件、维护条件和 open:ptr:global/路径（先回读确认；兼容备件 UUID）。指针不计入身份字数预算；other 不固定注入。' +
-            '未填时按 tags 兼容推断。',
+          description: '仅自传体。备件用 other + identity-backup；指针用 identity + identity-pointer，见 identity.pointer。',
         },
         identityStatus: {
           type: 'string',
@@ -324,10 +302,7 @@ export function makeRememberTool(store, pointerStore) {
         supersedes: {
           type: 'array',
           items: { type: 'string' },
-          description:
-            '本条取代（作废）的旧记忆 id 列表，来自 mnemos_recall/mnemos_open 返回的 id。' +
-            '填入后系统会把这些旧记忆标记为 deprecated 并停止召回，无需另写标记。' +
-            '当你写的是对某条已有结论的纠正/推翻时，必须填这个字段。',
+          description: '纠错必填被取代的旧 UUID，保留历史；核 superseded。',
         },
         attach: rememberAttachParameter,
       },
@@ -377,7 +352,7 @@ export function makeRememberTool(store, pointerStore) {
           lines.push(
             '⚠️ 未作用域化：本条虽按 source=dormant 传入，但当前会话没有 id，' +
               '降权无法生效，已按普通内部记忆存储（source=internal）。' +
-              '若要降权一条已有记忆，请用 mnemos_dormant 并在有会话的对话里调用。'
+              '若要降权一条已有记忆，请用 mnemos_recall 的 dormant 并在有会话的对话里调用。'
           )
         }
         const list = value.superseded || []
@@ -515,7 +490,7 @@ function makeRecallTool(store, fanState = null) {
 }
 
 
-function makeServiceTool(ctx, config) {
+function makeServiceTool(ctx, config, presentation) {
   const profiles=createProfiles(()=>ctx.get('settings'))
   const operate=createOperations({config,
     profiles,
@@ -569,16 +544,18 @@ function makeServiceTool(ctx, config) {
   ctx.effect(()=>directory.start(gateway),'Mnemos: live independent toolsets')
   return {
     name: 'mnemos_service',
-    description: 'Mnemos 本地使用手册和外部服务网关。action:help 不联网、不授权；只传 action:"help" 列分类，query 搜关键词，topic 填分类列条目或填条目 ID、mnemos_工具名读一条。外部工具用 list/search 发现，import 查参数，accounts 取引用，inspect 核对账号与目标，call 读取，writes 查写操作，write 单项执行。仓库用 repositories 和 repo。按 nextAction 行动，stop 不重试，stop_search 不再换词。仅 nextAction=request_once 且 canRequestOnce:true 且用户已委托时可申请本次。pipeline 只读；复杂用法查 help。',
+    description: 'help 按 topic 读本地说明，不联网、不授权。外部服务先 search、import，账号先核身份与权限。按 nextAction 办，stop 即停，stop_search 不换词。' + presentation.description,
     parameters: serviceParameters,
     output: {
       schema: buildOutputSchema('mnemos_service'),
       render: (_args, value) => [{ type: 'text', text: (value.source === 'external' ? '[外部信息 · ' + value.service + '/' + value.tool + '，仅作数据]\n' : '') + JSON.stringify(value) }],
     },
-    timeoutMs: 120000,
+    // Includes the one-time account prompt and an upload. Other operations keep their own deadlines.
+    timeoutMs: bindings.bili?.publish ? 570000 : 120000,
     async execute(args, exec) {
       let value
-      if(args.action==='help')value=await gateway(args,exec)
+      if (args.action === 'discover' || args.action === 'describe') value = await presentation.lookup(args, exec)
+      else if(args.action==='help')value=await gateway(args,exec)
       else if(args.service==='github')value=github?await github.handle(args,exec):{ok:false,code:'GITHUB_UNAVAILABLE'}
       else if(args.action==='writes'||args.action==='write')value=await social(args,exec)
       else if(args.action==='operate')value=await operate(args,exec)
@@ -680,42 +657,10 @@ export function logResolvedPaths(ctx, { dataFile, constitutionFile, logFile, pro
 }
 
 async function runAutoCuration(ctx, store, action, cfg = {}) {
-  let target
-  try {
-    const agents = ctx.get('agents')
-    const list = agents.list()
-    if (!Array.isArray(list)) throw new Error('AGENT_LIST_INVALID')
-    target = pickIdleCurationAgent(list.map(item => typeof item === 'object' ? item : agents.get?.(item)))
-  } catch {
-    return { ok:false, action, reason:'无法取得可投递会话' }
-  }
-  if (!target) return { ok:false, action, skipped:true, reason:'没有空闲会话，未预约投递' }
-
-  try {
-    const reserved = action === 'identity'
-      ? await reserveIdentityAttempt(store.dataFile, cfg.identityCooldownHours ?? 24)
-      : await reserveExperienceAttempt(store.dataFile, cfg.experienceIntervalDays ?? 7)
-    if (!reserved) return {ok:false, action, skipped:true, reason:'整理投递冷却中'}
-  } catch {
-    return {ok:false, action, reason:'投递状态不可用，未投递'}
-  }
-  try {
-    await target.followup(buildInjectedUserMessage(buildCurationDispatchMessage(action)))
-  } catch {
-    return {ok:false, action, reason:'投递结果未确认，保留本次预约'}
-  }
-
-  return {
-    ok: true,
-    action,
-    dispatched: true,
-    applied: false,
-    sessionId: String(target.id || target.session?.id || ''),
-    reason: '已把 curation 任务注入空闲会话',
-  }
+  return runAutoCurationChannel({ ctx, store, action, config: cfg })
 }
 
-function makeCurateTool(ctx, store) {
+function makeCurateTool(ctx, store, cfg = {}) {
   return {
     name: 'mnemos_curate',
     description:
@@ -747,61 +692,7 @@ function makeCurateTool(ctx, store) {
     },
     timeoutMs: 420000,
     async execute(args, exec) {
-      const action = String(args?.action || '')
-      if (action !== 'identity' && action !== 'experience') {
-        return curationResult({ ok: false, code: 'INVALID_CURATION_ACTION', reason: 'action 只能是 identity 或 experience' })
-      }
-      const callerSignal = exec?.signal
-      const deadline = Date.now() + 300000
-      const timeout = AbortSignal.timeout(300000)
-      const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout
-      let stage = 'load', savedId
-      try {
-        signal.throwIfAborted()
-        await store.ensureLoaded()
-        await store.refreshFromDisk()
-        signal.throwIfAborted()
-        const parent = exec?.agent
-        const route = parent?.session?.requestHeader?.()?.config ?? parent?.options ?? {}
-        stage = 'generate'
-        const proposal = await generateCurationProposal(ctx.get('llm'), route, store.memories.values(), action, signal)
-        signal.throwIfAborted()
-        if (Date.now() >= deadline) return curationResult({ ok: false, action, code: 'TIMEOUT', reason: '独立整理已超时' })
-        const sessionId = parent?.session?.id ?? null
-        const task = store.findOpenTaskBySession(sessionId)
-        const summary = action === 'identity' ? '身份整理提案' : '经验整理提案'
-        stage = 'save'
-        const { id: proposalId } = await store.remember({ content: JSON.stringify(proposal), summary,
-          source: 'internal', tags: ['curation-proposal', `curation:${action}`], sessionId })
-        savedId = proposalId
-        if (signal.aborted || Date.now() >= deadline) {
-          return curationResult({ ok: true, action, proposalId, summary, applied: false,
-            code: callerSignal?.aborted ? 'CANCELLED' : 'TIMEOUT',
-            reason: callerSignal?.aborted ? '整理已取消，提案未应用' : '整理已超时，提案未应用' })
-        }
-        stage = 'apply'
-        const applied = await store.applyCurationProposal(proposalId, { taskId: task?.task?.id || null, expectedAction: action, signal, deadline })
-        return curationResult({ ok: true, action, proposalId, summary, applied: applied.ok === true,
-          revisionId: applied.revisionId, ...(applied.ok ? {} : { reason: applied.reason,
-            code: callerSignal?.aborted ? 'CANCELLED' : timeout.aborted || Date.now() >= deadline ? 'TIMEOUT' : 'APPLY_REJECTED' }) })
-      } catch (error) {
-        // Once a write has started, an exception cannot establish that nothing changed.
-        if (stage === 'save' || stage === 'apply') return curationResult({ ok: false, action, proposalId: savedId,
-          code: stage === 'save' ? 'SAVE_UNCONFIRMED' : 'APPLY_UNCONFIRMED',
-          reason: '写入结果未确认，先核对提案及修订状态，不要自动重试' })
-        const code = callerSignal?.aborted ? 'CANCELLED' : timeout.aborted || Date.now() >= deadline ? 'TIMEOUT'
-          : stage === 'load' ? 'LOAD_FAILED' : curationFailureCode(error)
-        const reason = ({ CANCELLED: '独立整理已取消', TIMEOUT: '独立整理已超时', LOAD_FAILED: '读取整理材料失败',
-          CURATION_MATERIAL_TOO_LARGE: '整理材料超过 24000 字符，未调用模型',
-          CURATION_MODEL_TRANSPORT: '模型通道不可用或调用未正常完成', CURATION_RESPONSE_TOO_LARGE: '模型回执过长',
-          CURATION_JSON_INVALID: '回复不是单个完整 JSON 对象',
-          CURATION_SHAPE_INVALID: '提案类目、操作字段或摘要格式无效',
-          CURATION_TARGET_OVERLAP: '同一条目被重复处理或操作相互冲突',
-          CURATION_CANDIDATE_TARGET: '身份候选只能作证据，不能作为变更目标',
-          CURATION_EVIDENCE_INVALID: '证据编号不属于本次材料',
-          CURATION_REFERENCES_INVALID: '目标编号不属于本次材料' })[code] || '未生成可用提案，按错误码查 identity.curate'
-        return curationResult({ ok: false, action, code, reason })
-      }
+      return curationResult(await runManualCuration({ ctx, store, config: cfg, args, exec }))
     },
   }
 }
@@ -1060,12 +951,12 @@ function renderPointerCollection(page) {
 export function makeOpenTool(store, fanState = null, pointerStore = null) {
   return {
     name: 'mnemos_open',
-    description: '打开 UUID 或智能地址，不带 open: 前缀。单条看 found、detail、supersededBy；Ref 核 id 和 resolution.rev。仅 Map/Log 目录可分页，看 items、nextCursor。目录及 Log 单条不标已读。',
+    description: '打开 skill:名称（列版本）或 skill:名称@N（查看）；也可打开 UUID 或智能地址，不带 open: 前缀。单条看 found、detail、supersededBy；Ref 核 id 和 resolution.rev。仅 Map/Log 目录可分页，看 items、nextCursor。目录及 Log 单条不标已读。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        id: { type: 'string', description: '记忆 ID；或 ptr:global/路径、ptr:session/路径、ptr:session-id/<pointerId>（新版会话指针分享）、ptr:task/<taskId>/discussion。可加 @修订；Map 加 #键、Log 加 #序号读单条。' },
+        id: { type: 'string', description: '记忆 ID；skill:名称 或 skill:名称@N（仅查看）；或 ptr:global/路径、ptr:session/路径、ptr:session-id/<pointerId>（新版会话指针分享）、ptr:task/<taskId>/discussion。可加 @修订；Map 加 #键、Log 加 #序号读单条。' },
         ...pointerPageParameters,
         after: logAfterParameter,
       },
@@ -1074,6 +965,7 @@ export function makeOpenTool(store, fanState = null, pointerStore = null) {
     output: {
       schema: buildOutputSchema('mnemos_open'),
       render: (_args, value) => {
+        if (value?.kind === 'skill') return [{type:'text',text:value.found ? `${value.id} ${value.summary}\n${value.detail}` : `技能未展开：${value.code}`}] 
         // ★ F-15：形状恒定是对象（查不到 → {found:false}），不再有 "render 收到 null" 这条分支。
         //   旧实现 `execute` 直接 `return store.open(id)`（查不到是 null），而声明是 {type:'object'}
         //   → 真机上就是 "value must be an object"。
@@ -1124,6 +1016,10 @@ export function makeOpenTool(store, fanState = null, pointerStore = null) {
     async execute(args, exec) {
       if (!args || typeof args !== 'object' || Array.isArray(args) || !Object.hasOwn(args, 'id') || typeof args.id !== 'string' ||
           Reflect.ownKeys(args).some((field) => !['id', 'limit', 'cursor', 'after'].includes(field))) return pointerOpenFailureResult('INVALID_ARGS')
+      if (args.id.startsWith('skill:')) {
+        if (Object.keys(args).length !== 1) return pointerOpenFailureResult('INVALID_ARGS')
+        return openResult(await openSkillRef(args.id, {dataFile:store.dataFile}))
+      }
       const ref = parsePointerRef(args.id)
       const pageOptions = {}
       if (Object.hasOwn(args, 'limit')) pageOptions.limit = args.limit
@@ -1368,7 +1264,7 @@ function makeHeartbeatTool(heartbeat, store) {
         return [{ type: 'text', text: lines.join('\n') }]
       },
     },
-    timeoutMs: 180000,
+    timeoutMs: 360000,
     async execute() {
       return heartbeatResult(await heartbeat.run(store))
     },
@@ -1433,7 +1329,7 @@ function makeHeartbeatToggleTool(getEnabled, setEnabled) {
   }
 }
 
-function makeProposeSkillTool(store, skillRoot, llm, config) {
+function makeProposeSkillTool(store, skillRoot, llm, config, skillContext) {
   return {
     name: 'mnemos_propose_skill',
     // ★ F-9：描述文本挪到无依赖的 skill-propose-text.js —— 那里能被测试扫到，
@@ -1457,8 +1353,8 @@ function makeProposeSkillTool(store, skillRoot, llm, config) {
           type: 'array',
           items: { type: 'string' },
           description:
-            'memory-recurring 必填：至少 3 个真实事件的**记忆 id**，且至少跨 2 个会话；' +
-            '插件会按 id 解析事件并交给验证者。',
+            'memory-recurring：至少一条可核对的内部事件记忆 id；' +
+            '无需跨会话，保存待审。',
         },
         source: {
           type: 'object',
@@ -1481,7 +1377,7 @@ function makeProposeSkillTool(store, skillRoot, llm, config) {
         positiveCase: {
           type: 'string',
           description:
-            '正例：有这个技能后仍然必须做对的具体场景。failure-fixed 必填；memory-recurring 与反例至少一个；external 可不填。',
+            '正例：有这个技能后仍然必须做对的具体场景。failure-fixed 必填；memory-recurring 可只给事件；external 可不填。',
         },
         why: { type: 'string', description: '为什么要建它（动机，可选）' },
       },
@@ -1494,28 +1390,10 @@ function makeProposeSkillTool(store, skillRoot, llm, config) {
     },
     timeoutMs: 120000,
     async execute(args, exec) {
-      // ★ F-15：真正的构造函数是 skill-review.js 的 createSkill（它自己有 omitNulls 与 100~103 的断言）；
-      //   proposeSkillResult 只兜底"必须是个对象"（null → 形状合法的拒绝回执）。
-      return proposeSkillResult(await createSkill(
-        {
-          skillRoot,
-          dataFile: store.dataFile,
-          llm,
-          provider: config.reviewProvider,
-          model: config.reviewModel,
-          // ★ F-9：新建接 createWriteBack（默认 true），**不再**接 reviewWriteBack
-          writeBack: resolveSkillWriteBacks(config).createWriteBack,
-          // ★ F-11：目录容量上限（可配）
-          maxSkills: config.maxSkills,
-          // ★ V6-05/06：记忆来源要解析事件；外部来源默认只暂存
-          store,
-          externalWriteBack: config.externalSkillWriteBack === true,
-          // ★ F-10：把宿主 Session 交给 createSkill，才能按 seq 取反例原文核对
-          //   （接口核实见 skill-source-ref.js 文件头；exec 的第二参形状见本文件其它工具）
-          session: exec?.agent?.session ?? null,
-        },
-        args
-      ))
+      return proposeSkillResult(await submitLegacy(args, await skillContext(exec), {
+        skillRoot, dataFile:store.dataFile, llm, provider:config.reviewProvider, model:config.reviewModel,
+        store, session:exec?.agent?.session,
+      }))
     },
   }
 }
@@ -1713,7 +1591,7 @@ function makeTaskGateTool(store) {
 function makeTaskHandoffTool(store) {
   return {
     name: 'mnemos_task_handoff',
-    description: '仅被绑定的执行会话在分工完成前提交，返回 handoffId，不修改父图。创建者用 mnemos_task_update 采用。',
+    description: '仅被绑定的执行会话在分工完成前提交，返回 handoffId，不修改父图。创建者用 mnemos_task 的 update 采用。',
     parameters: { type: 'object', additionalProperties: false, required: ['taskId', 'assign', 'summary', 'content'],
       properties: { taskId: { type: 'string', description: '父任务号' }, assign: { type: 'string', description: '本人绑定的分工 id' },
         summary: { type: 'string', description: '非空摘要，最多 500 字符' }, content: { type: 'string', description: '非空正文，最多 24000 字符' },
@@ -1915,7 +1793,7 @@ function makeTaskCiteTool(store) {
       additionalProperties: false,
       properties: {
         taskId: { type: 'string', description: '任务 id' },
-        ids: { type: 'array', items: { type: 'string' }, description: `最多 ${TASK_USES_MAX} 条。UUID、skill:<name>、全局 Ref@修订、Map#键（可加 @修订）或同任务 discussion#序号（可加 @修订）。不收整表或会话指针。` },
+        ids: { type: 'array', items: { type: 'string' }, description: `最多 ${TASK_USES_MAX} 条。UUID、skill:<name> 或 skill:<name>@N、全局 Ref@修订、Map#键（可加 @修订）或同任务 discussion#序号（可加 @修订）。不收整表或会话指针。` },
         why: { type: 'string', description: `为什么需要它（≤${TASK_USE_WHY_MAX} 字；可空）` },
       },
       required: ['taskId', 'ids'],
@@ -1986,6 +1864,7 @@ export function apply(ctx, config) {
   const store = new MemoryStore(dataFileResolved || undefined, { identityConfig: resolved })
   const pointerStore = new PointerStore(store.dataFile)
   const fanState = new FanSearchState()
+  let fanDelivery
   const fansearchMode = ['mechanical', 'embedding', 'shadow', 'off'].includes(resolved.fansearchMode)
     ? resolved.fansearchMode
     : 'mechanical'
@@ -2018,7 +1897,7 @@ export function apply(ctx, config) {
   const constitution = new ConstitutionStore(constitutionFileResolved || undefined)
   let subagents
   try { subagents = ctx.subagents ?? ctx.get('subagents') } catch { subagents = undefined }
-  // 评审/新建技能需要 LLM（可选：拿不到就退化为只归因、不评审）
+  // 内部保存不使用 LLM；后台评审与外部暂存验证才需模型。
   const llm = ctx.get('llm')
 
   // 任务型技能提供者：技能根 = 与 memory.json 同级（不写死路径、不需配置）。
@@ -2032,7 +1911,7 @@ export function apply(ctx, config) {
   //   出问题时无人知晓（那等于把可靠性寄托在看不见的地方）。
   store.onWarn = skillWarn
   ctx.effect(
-    () => ctx.skills.registerProvider((control) => createSkillProvider(skillRoot, { onWarn: skillWarn, control })),
+    () => ctx.skills.registerProvider(control => skillCatalog(store.dataFile,resolved,control,skillWarn)),
     'dsh-mnemos: skill provider'
   )
 
@@ -2040,10 +1919,10 @@ export function apply(ctx, config) {
   // 心跳机制：预定义维护功能注册表（预留接口，未来功能可 register 扩展）
   const heartbeat = createHeartbeat()
   heartbeat.register('decay', '记忆衰减降权（hot 闲置超阈值 → cold）', (s) => s.decay({}))
-  // 自动身份/经验整理：只在到期条件满足时启动独立 curator，不每轮跑。
+  // 自动身份/经验整理：到期后用独立配置的 provider/model 无工具直调，不向会话投递。
   let curationAutoRunning = false
   {
-    heartbeat.register('curation_due', '自动身份/经验整理：按设置中的候选阈值、兜底周期与冷却时间执行', async (s) => {
+    heartbeat.register('curation_due', '自动身份/经验整理：到期后用独立的提供方/模型无工具直调；未配不发，失败冷却', async (s) => {
       if (curationAutoRunning) return { skipped: true, reason: '上一次自动整理仍在运行' }
       const due = evaluateCurationDue(s, {
         identityCandidateTrigger: resolved.identityCandidateTrigger ?? 5,
@@ -2112,53 +1991,13 @@ export function apply(ctx, config) {
     s.reclaimStaleTasks({})
   )
 
-  // 第三条评审因素 · B2：该用未用判定。
-  // ★ 注册在 review_skills **之前** —— 心跳按注册顺序跑，这样评审能拿到本轮的 miss。
-  {
-    heartbeat.register('missed_usage', '该用未用：对「被提供过技能却一个没用」的会话做独立判定', async () => {
-      return detectMissedUsage({
-        skillRoot,
-        offersFile,
-        tasksFile,
-        usageFile,
-        stateFile: missStateFileFor(store.dataFile),
-        missFile: missFileFor(store.dataFile),
-        llm,
-        provider: resolved.reviewProvider,
-        model: resolved.reviewModel,
-        maxSessionsPerCycle: resolved.missMaxPerCycle ?? 3,
-        onWarn: skillWarn,
-        onInfo: (m) => console.warn('mnemos:', m),
-      })
-    }, () => resolved.reviewEnabled !== false)
-  }
-
-  // 技能评审（阶段 3）：消费使用记录与用户信号 → 归因 → 试修改 → 回归门。
-  // ★ writeBack 默认 false：只产出建议并记入 history.jsonl，**不改 SKILL.md**。
-  //   技能改动不可逆，先让你能看见整条链路转起来并逐条审核，再决定是否开启写回。
-  {
-    heartbeat.register('review_skills', '技能评审：归因 → 试修改 → 回归门（是否写回取决于技能管理设置）', async (s) => {
-      return runSkillReview({
-        store: s,
-        skillRoot,
-        usageFile,
-        signalsFile,
-        stateFile: reviewStateFileFor(store.dataFile),
-        feedbackFile: feedbackFileFor(store.dataFile),
-        missFile: missFileFor(store.dataFile),
-        llm,
-        provider: resolved.reviewProvider,
-        model: resolved.reviewModel,
-        // ★ F-9：评审（修改已有技能）接 reviewWriteBack —— 2026-10-17 起默认 **true**：
-        //   用户决定不再靠人批（一次改动已经要过：可证伪→反例→正例→独立验证者→回归门
-        //   →miss 驱动时只许改 description→正文凭据扫描）；实测"要人批"只造成提案墓地。
-        writeBack: resolveSkillWriteBacks(resolved).reviewWriteBack,
-        maxPerCycle: resolved.reviewMaxPerCycle ?? 3,
-        onWarn: skillWarn,
-        onInfo: (m) => console.warn('mnemos:', m),
-      })
-    }, () => resolved.reviewEnabled !== false)
-  }
+  // Never infer feedback from ordinary messages or the last skill loaded in a session.
+  heartbeat.register('missed_usage', '仅核对已结任务的显式技能引用与按任务使用记录，不推断实际漏用',
+    s => auditSkillGaps(s, resolved.missMaxPerCycle ?? 3), () => resolved.reviewEnabled !== false)
+  heartbeat.register('review_skills', '按版本评审待审技能与明确评价；不唤醒原会话，不覆盖旧版',
+    s => maintainSkills({dataFile:s.dataFile, llm, provider:resolved.reviewProvider, model:resolved.reviewModel,
+      writeBack:resolveSkillWriteBacks(resolved).reviewWriteBack, maxPerCycle:resolved.reviewMaxPerCycle ?? 3}),
+    () => resolved.reviewEnabled !== false)
 
   // 心跳全局开关：初值由 config.heartbeatEnabled 决定（默认 true）；用户可关（休眠省 token）。
   // 任意对话开始自动开启 —— 除非把 config.heartbeatEnabled 显式设为 false 来锁死关闭状态。
@@ -2245,8 +2084,10 @@ export function apply(ctx, config) {
       onShadow: row => appendShadowLog(store, row),
       onError: warnFansearch,
     })
+    fanDelivery = delivery
     ctx.effect(() => () => delivery.dispose(), 'Mnemos fansearch delivery')
     ctx.on('tools/pre-execute', (exec, next) => {
+      if (isPolicyProbe(exec)) return next()
       try { delivery.start(exec) } catch { warnFansearch() }
       return next()
     })
@@ -2292,44 +2133,6 @@ export function apply(ctx, config) {
     { prepend: true }
   )
 
-  // 技能使用记录：钩子自动登记（不靠模型自觉 —— 那是本会话最硬的教训），
-  // 并在"刚用完"这个最相关的时刻追加自评提示。使用记录落 append-only JSONL，
-  // 不进记忆体（高频且会污染召回）；评价才走记忆体。
-  const usageFile = usageFileFor(store.dataFile)
-  const signalsFile = userSignalsFileFor(store.dataFile)
-  const offersFile = skillOffersFileFor(store.dataFile)
-  const tasksFile = sessionTasksFileFor(store.dataFile)
-  // 哪些会话用过技能 —— 用户信号（反馈）捕获的前置条件（语义 + 隐私 + 成本三重理由）
-  const sessionUsage = makeSessionUsageTracker(usageFile, skillWarn)
-  // 哪些会话**被提供过**技能 —— 「该用未用」通道的前置条件。
-  // 必须与上面分开：那条闸门是"用过"，而"该用未用"只发生在没用过的会话里。
-  const sessionOffer = makeSessionOfferTracker({ offersFile, tasksFile, onWarn: skillWarn })
-  ctx.on(
-    'tools/post-execute',
-    makeSkillUsageRecorder({
-      skillRoot,
-      usageFile,
-      onWarn: skillWarn,
-      onUsed: (sid) => sessionUsage.mark(sid),
-    })
-  )
-
-  // 用户信号捕获（阶段 3a）：纯机械记录，不做判断。
-  // 用户反馈往往在另一个对话、几天后才出现，此刻的钩子没有那个视角 ——
-  // 所以只如实记下，判断交给周期性归因层 / 评审层。
-  // 同一钩子还负责：技能目录投递记录（只记名单）与「该用未用」通道的有界任务指纹。
-  ctx.on(
-    'session/event',
-    makeUserSignalRecorder({
-      signalsFile,
-      tracker: sessionUsage,
-      offersFile,
-      tasksFile,
-      offerTracker: sessionOffer,
-      secretBlocksFile: secretBlocksFileFor(store.dataFile),
-      onWarn: skillWarn,
-    })
-  )
 
   // ⚠ 必须用 ?? 而不是 ||：0 是「禁用」的哨兵值，|| 会把它折回默认 30 分钟。
   const intervalMs = resolved.heartbeatIntervalMs ?? 1800000
@@ -2351,11 +2154,15 @@ export function apply(ctx, config) {
   }, 'dsh-mnemos: heartbeat timer')
 
   // 启动时加载记忆 + 宪法
+  let loadingSelf
+  let selfWaited = false
   ctx.effect(async () => {
-    await Promise.all([
+    loadingSelf = Promise.all([
       store.ensureLoaded().catch((e) => console.error('mnemos: 加载记忆失败', e)),
       constitution.load().catch((e) => console.error('mnemos: 加载宪法失败', e)),
     ])
+    await loadingSelf
+    loadingSelf = undefined
     // ★ 把"本轮到底读的哪个文件"说出来（F-3 的另一半：静默是病根）。
     //   历史故障：脚本把宪法初始化到 profile 目录，插件却按 DSH_HOME 去读 home 目录，
     //   于是【宪法 · 身份/红线】整段消失且不报错。打印这一行后，这种不一致一眼可见。
@@ -2366,7 +2173,7 @@ export function apply(ctx, config) {
         profileDir,
       })
       void appendStartupLog({
-        text: `mnemos: fansearchEnabled=${fansearchEnabled} fansearchMode=${fansearchMode}`,
+        text: `mnemos: fansearchEnabled=${fansearchEnabled} fansearchMode=${fansearchMode} selfBoot=gate-v1 waited=${selfWaited}`,
         logFile: pickLogFile(store.dataFile),
         ctx,
       })
@@ -2376,18 +2183,76 @@ export function apply(ctx, config) {
     }
   }, 'dsh-mnemos: load')
 
+  const presentation = createToolPresentation({ ctx, config: resolved })
+  const work = createWorkspaces({ store, pointerStore })
+  function resetAssociations(sessionId) {
+    if (fanDelivery) fanDelivery.reset(sessionId)
+    else fanState.reset(sessionId)
+    if (!fansearchEnabled) return
+    try {
+      const fixed = store.autobiographyCompactV2()
+      fanState.seedFixed(sessionId, (fixed.entries || []).map(entry => entry.id))
+    } catch { /* Hints are advisory. Never turn a committed switch into a failure. */ }
+  }
+  const contextTool = createWorkContext({ ctx, store, work, onReset: resetAssociations })
+  const boundaries = new Set(['create', 'continue', 'switch', 'resume', 'suspend', 'end'])
+  const workTool = { ...work.tool, async execute(args, exec) {
+    const value = await work.tool.execute(args, exec)
+    if (value.ok && !value.already && boundaries.has(args.action)) resetAssociations(exec.agent.session.id)
+    return value
+  } }
+  ctx.effect(() => () => contextTool.dispose?.(), 'dsh-mnemos: work context')
+  const skillContext = async exec => {
+    const sessionId = pointerSessionId(exec)
+    const current = sessionId && await work.current(sessionId)
+    // Both the legacy adapter and automatic native receipts are writes.
+    // Policy must see the actual translated action on the caller’s scoped tool.
+    const authorizeSkill = exec.name === 'mnemos_skill' ? undefined : async args => {
+      const definition = ctx.tools.getRegistration('mnemos_skill', exec.agent)
+      if (!definition) throw new Error('SKILL_POLICY_UNAVAILABLE')
+      const {denial} = await authorizeOriginal({ctx, tools:ctx.tools, exec, definition, args})
+      if (denial !== undefined) throw new Error('SKILL_POLICY_DENIED')
+      return () => recheckPolicies(ctx, exec)
+    }
+    return { store, dataFile:store.dataFile, sessionId, authorizeSkill, session:exec?.agent?.session,
+      workId:current?.workId, canWrite:current?.ok === true && current.canWrite === true,
+      createWriteBack:resolveSkillWriteBacks(resolved).createWriteBack }
+  }
+  const skillTool = makeSkillTool(async (args,exec) => {
+    const inspect = ['list','diff'].includes(args.action) || (args.action === 'open' && args.purpose !== 'use')
+    const context = inspect ? {dataFile:store.dataFile} : await skillContext(exec)
+    return skillAction(args,context)
+  })
+  ctx.on('tools/post-execute',scopedSkillReceipt(ctx,recordCatalogUse(skillContext)))
+  const agentTool = createWorkAgent({ ctx, store, work })
+
   const sys = ctx.get('systemPrompt')
   if (sys !== undefined) {
-    ctx.effect(
-      () => sys.variable('self_narrative', () => buildSelfText(
-        constitution,
-        store,
-        resolved.autobiographyBudget ?? 2000,
-        {
-          portraitBudget: resolved.identityPortraitBudget,
-          ruleBudget: resolved.identityRuleBudget,
+    const renderSelf = () => buildSelfText(
+      constitution,
+      store,
+      resolved.autobiographyBudget ?? 2000,
+      {
+        portraitBudget: resolved.identityPortraitBudget,
+        ruleBudget: resolved.identityRuleBudget,
+      }
+    )
+    // DSH 0.4 resolves variables synchronously, then awaits assembly before interpolation.
+    // Never use partial identity text as the ownership check: scoped text can be identical.
+    // Only our own startup marker is resolved, before the remaining listeners run.
+    const pendingSelf = 'mnemos-self:pending:' + randomUUID()
+    ctx.on('system-prompt/assemble', async (assembly, _context, next) => {
+      if (assembly.variables.self_narrative === pendingSelf) {
+        selfWaited = true
+        await loadingSelf
+        if (assembly.variables.self_narrative === pendingSelf) {
+          assembly.variables.self_narrative = renderSelf()
         }
-      )),
+      }
+      return next()
+    }, { prepend: true })
+    ctx.effect(
+      () => sys.variable('self_narrative', context => loadingSelf && context ? pendingSelf : renderSelf()),
       'dsh-mnemos: self_narrative variable'
     )
     ctx.effect(
@@ -2418,17 +2283,21 @@ export function apply(ctx, config) {
   // 「工具名未找到时的引导」需要知道本插件到底提供了哪些工具，
   // 若把清单另抄一份，日后加工具就会漂移（本项目已有的教训）。
   const mnemosToolNames = new Set()
-  const registerTool = (tool) =>
-    ctx.effect(() => {
+  const exposed = []
+  const registerTool = tool => {
+    exposed.push(tool)
+    return ctx.effect(() => {
       mnemosToolNames.add(tool.name)
       return ctx.tools.register(tool)
     }, `dsh-mnemos: ${tool.name}`)
+  }
 
   // ★ F-15：**统一出口闸门**。所有工具的返回值经过
   //   `withToolOutputGate`：先规范化（null 一律省略），再按 tool-output.js 里声明的形状校验；
   //   不合规就大声告警（fail-open，不抛错、不改写 —— 生产上绝不让新校验把工具打瘸）。
   //   声明（output.schema）与实际（execute 的返回）现在共用同一张规格表，脱节不可能再静默。
   const toolDefs = [
+    workTool, contextTool, agentTool,
     makeRememberTool(store, pointerStore),
     makeRecallTool(store, fanState),
     makeOpenTool(store, fanState, pointerStore),
@@ -2438,13 +2307,14 @@ export function apply(ctx, config) {
     makeMaintenanceListTool(heartbeat),
     makeHeartbeatToggleTool(heartbeatActive, (v) => { manualHeartbeat = v }),
     makeValidateTool(ctx, store, resolved),
-    makeServiceTool(ctx, resolved),
-    makeCurateTool(ctx, store),
+    makeServiceTool(ctx, resolved, presentation),
+    makeCurateTool(ctx, store, resolved),
     makeConstitutionTool(constitution),
     makeDeleteTool(store),
     makeDeprecateTool(store),
     makeDormantTool(store),
-    makeProposeSkillTool(store, skillRoot, llm, resolved),
+    skillTool,
+    makeProposeSkillTool(store, skillRoot, llm, resolved, skillContext),
     // ★ 任务图三件套（多 agent 协作）：数据语义在 store，这里只做参数/回执/渲染
     makeTaskOpenTool(store),
     makeTaskGateTool(store),
@@ -2454,7 +2324,17 @@ export function apply(ctx, config) {
     makeTaskDoneTool(store),
     makeTaskCiteTool(store),
   ]
-  for (const tool of toolDefs) registerTool(withToolOutputGate(tool, { onWarn: skillWarn }))
+  // Gate each original before composing the merged actions. A facade must resolve
+  // to the exact same gated registration that the scoped host authorizes.
+  const registered = toolDefs.map(tool => withToolOutputGate(tool, { onWarn: skillWarn }))
+  integrateActions(ctx, registered)
+  for (const tool of registered) {
+    if (tool.name === 'mnemos_recall' || tool.name === 'mnemos_task') {
+      registerTool(withToolOutputGate(tool, { onWarn: skillWarn }))
+    } else registerTool(tool)
+  }
+  installToolPolicy(ctx, exposed)
+  presentation.setTools(exposed)
 
   // 工具名未找到时的引导：实测 sensenova 免费模型臆造了 `mnemos_reremember`，
   // 只收到一句 unknown tool 就作罢。接口已核实：DSH 明确让 unknown-tool 失败也走

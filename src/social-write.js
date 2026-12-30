@@ -1,3 +1,5 @@
+import {coverProbeUnit,probeDef,safeProbeHost} from './bili-cover-probe.js'
+import {publishUnit,publishDef,PublicationFailure} from './bili-publish.js'
 import {nativeRows} from './native-identity.js'
 import {hasSecret} from './secret-patterns.js'
 import {createHash} from 'node:crypto'
@@ -37,23 +39,38 @@ function validate(fields,args){
   if(Boolean(args.parentRpid)!==Boolean(args.rootRpid))return '楼中楼需同时提供 parentRpid 和 rootRpid'
 }
 export function writeHints(bindings){
-  return Object.entries(bindings).map(([service,b])=>({id:service+'-write',key:b.key,platform:platforms[service],write:true,description:'写入 · 按账号授权',tools:Object.entries(catalog[service]).map(([name,[description]])=>({name,description}))}))
+  return Object.entries(bindings).map(([service,b])=>{
+    const tools=Object.entries(catalog[service]).map(([name,[description]])=>({name,description}))
+    if(service==='bili'&&b.publish)tools.push({name:'publish',key:b.publish.key,description:publishDef[0]})
+    if(service==='bili'&&b.coverProbe)tools.push({name:'cover_probe',key:b.coverProbe.key,description:probeDef[0]})
+    return {id:service+'-write',key:b.key,platform:platforms[service],write:true,description:'写入 · 按账号授权',tools}
+  })
 }
 const fail=(code,reason)=>({ok:false,code,reason})
 export function createSocialWrites({config,bindings,approve}){
   const busy=new Set()
   return async(input,exec)=>{
     if(!plain(input)||!['writes','write'].includes(input.action)||!Object.hasOwn(catalog,input.service)||typeof input.service!=='string'||Object.keys(input).some(k=>!['service','action','tool','account','args','requestOnce'].includes(k)))return fail('INVALID_INPUT','指定平台与操作，不支持批量写入')
-    const {service,tool,account}=input,b=bindings[service],platform=platforms[service],defs=catalog[service]
+    const {service,tool,account}=input,b=bindings[service],platform=platforms[service]
+    const pub=service==='bili'&&b?.publish
+    const probe=service==='bili'&&b?.coverProbe
+    const defs={...catalog[service]}
+    if(pub)defs.publish=publishDef
+    if(probe)defs.cover_probe=probeDef
+    const publishing=pub&&tool==='publish',probing=probe&&tool==='cover_probe'
+    const media=probing?probe:publishing?pub:null
     const rows=()=>nativeRows(config,{platform}),user=rows().find(x=>x.ref===account)
     // Only the leaf switch can be replaced by one-time consent.
     const access=name=>{
-      const leaf='write:'+service+':'+b.key+':'+name
+      const key=probe&&name==='cover_probe'?probe.key:pub&&name==='publish'?pub.key:b.key
+      const leaf='write:'+service+':'+key+':'+name
       const grants=config.toolsetGrants??[]
       const on=k=>grants.includes('on:'+k)&&!grants.includes('off:'+k)
       if(!user?.enabled||config.externalModulesEnabled===false||!Array.isArray(grants)||
         !rows().some(x=>x.enabled&&x.ref===account&&x.uid===user.uid&&x.name===user.name)||
         !on('module:'+service)||!on('module:'+service+':'+account)||grants.includes('off:'+leaf))return 'disabled'
+      // Diagnostics are never a persistent grant, even if an old settings UI offers one.
+      if(probe&&name==='cover_probe')return grants.includes('off:'+leaf+':'+account)?'disabled':'authorization_required'
       return on(leaf+':'+account)?'direct':'authorization_required'
     }
     if(!b)return fail('OPERATION_UNAVAILABLE','未配置本机写入适配器')
@@ -64,8 +81,10 @@ export function createSocialWrites({config,bindings,approve}){
     if(input.requestOnce!==undefined&&typeof input.requestOnce!=='boolean')return fail('INVALID_INPUT','requestOnce 必须为布尔值')
     const session=exec?.agent?.session,sid=session?.id,signal=exec?.signal
     if(!sid||signal?.aborted)return fail('CANCELED','会话无效或已取消')
-    const [description,fields]=defs[tool],args=structuredClone(input.args),reason=validate(fields,args)
+    const [description,fields]=defs[tool],args=structuredClone(input.args),reason=media?undefined:validate(fields,args)
     if(reason)return fail('INVALID_ARGUMENTS',reason)
+    let pkg
+    if(media)try{pkg=media.prepare(args,user.uid)}catch{return fail('INVALID_ARGUMENTS','请核对本机发件包、清单摘要和投稿 UID')}
     if(mode!=='direct'&&input.requestOnce!==true)return fail('APPROVAL_REQUIRED','此项未开启直接写入，可申请仅本次授权')
     if(busy.has(service))return fail('BUSY','已有待确认或执行中的操作')
     busy.add(service)
@@ -74,18 +93,44 @@ export function createSocialWrites({config,bindings,approve}){
     try{
       const pinned=args.filename?await mediaDigest(args.filename):''
       if(mode!=='direct'){
-        const detail=[`写入 ${service} · ${description}`,`账号：${user.name}（${user.uid}）`,JSON.stringify(args),pinned&&'文件摘要：'+pinned,'仅本次执行，可能不可撤销。'].filter(Boolean).join('\n')
+        const detail=[`写入 ${service} · ${description}`,`账号：${user.name}（${user.uid}）`,JSON.stringify(args),pkg?.detail,pinned&&'文件摘要：'+pinned,'仅本次执行，可能不可撤销。'].filter(Boolean).join('\n')
         check();if(await approve(exec,detail)!=='allowed-once')return fail('APPROVAL_DENIED','未获本人确认，未执行')
       }
-      check();const deadline=AbortSignal.timeout(90000)
+      check();const deadline=AbortSignal.timeout(publishing?450000:90000)
       const ctx={expectedSubject:user.uid,check,signal:AbortSignal.any([signal,deadline].filter(Boolean)),
+        fail(reason){code=reason;throw Error()},
         verifyPrincipal(error){check();if(error){code=error;throw Error()}verified=true},
         beforeWrite(){check();if(!verified||sent||deadline.aborted)throw Error();sent=true;verified=false}}
       code='OPERATION_UNAVAILABLE'
+      if(probing){
+        const {host,hostSHA256}=await probe.run(pkg,ctx);check();ctx.signal.throwIfAborted()
+        if(!sent||!verified)throw Error()
+        if(safeProbeHost(host))return {ok:true,service,tool,source:'external',result:{acknowledged:true,state:'cover_diagnosed',host,trust:'unverified'}}
+        if(typeof hostSHA256!=='string'||!/^[0-9a-f]{64}$/.test(hostSHA256))throw Error()
+        return {ok:true,service,tool,source:'external',result:{acknowledged:true,state:'cover_host_redacted',hostSHA256}}
+      }
+      if(publishing){
+        const receipt=await pub.run(pkg,ctx);check()
+        if(!sent||!verified||receipt?.state!=='submitted'||!/^BV[A-Za-z0-9]{10}$/.test(receipt.bvid)||!Number.isSafeInteger(receipt.aid)||receipt.aid<=0)throw Error()
+        return {ok:true,service,tool,source:'external',result:{acknowledged:true,bvid:receipt.bvid,aid:receipt.aid,state:'submitted'}}
+      }
       const ok=await b.run(tool,args,ctx,pinned);check()
       if(!sent||!verified||ok!==true)throw Error()
       return {ok:true,service,tool,source:'external',result:{acknowledged:true}}
-    }catch{return sent?fail('WRITE_UNCONFIRMED','已发出但结果未确认，请到客户端核对，勿重试'):fail(code,args.filename?'请核对投稿目录、账号及授权':'账号、权限或来源核验未通过，未发送')}
+    }catch(err){
+      if(probing&&sent)return {ok:false,service,tool,source:'external',code:'WRITE_UNCONFIRMED',failedStep:'cover',outcome:'probe_unknown',reason:'封面诊断结果未确认，不重试'}
+      if(publishing&&err instanceof PublicationFailure){
+        // outcome describes the final archive request, not whether media bytes were transferred.
+        // After upload dispatch every failure still requires verification, even an explicit refusal.
+        const uncertain=sent||err.code==='WRITE_UNCONFIRMED'
+        return {ok:false,service,tool,source:'external',code:uncertain?'WRITE_UNCONFIRMED':err.code,
+          failedStep:err.step,outcome:err.outcome,result:err.detail,
+          reason:uncertain?'投稿操作中断，请核对记录':'投稿前检查失败，未放行本次投稿',
+          nextAction:uncertain?'verify_result':'stop',canRequestOnce:false}
+      }
+      if(sent||code==='BILI_RESERVED')return fail('WRITE_UNCONFIRMED','本次或此前可能已发出，结果未确认，请到客户端核对，勿重试')
+      return fail(code,publishing?'未上传，请核对身份、声明、分区和发件包':args.filename?'请核对投稿目录、账号及授权':'账号、权限或来源核验未通过，未发送')
+    }
     finally{busy.delete(service)}
   }
 }
@@ -116,6 +161,8 @@ export function localWrites(){
       const result=await invokeMcp({...m,platform,whoami:bili?'bilibili_whoami':'identity',tools:[{name,params}]},!bili,name,args,ctx,env)
       return bili?result.length>0:result.length===1&&result[0].text==='acknowledged'
     }}
+    if(bili)try{out[service].publish=publishUnit(m)}catch{/* absent or changed uploader: preserve the original six */}
+    if(bili)try{out[service].coverProbe=coverProbeUnit(m)}catch{/* independent optional cover probe */}
   }catch{/* absent source stays unavailable */}
   return out
 }

@@ -5,9 +5,10 @@ import { test } from 'node:test'
 test('curation tool uses only an isolated model and records a validated proposal', async () => {
   const source = await readFile(new URL('../src/index.js', import.meta.url), 'utf8')
   const body = source.slice(source.indexOf('function makeCurateTool('), source.indexOf('function makeConstitutionTool('))
-  const { generateCurationProposal, curationFailureCode } = await import('../src/curation-material.js')
-  const make = Function('buildOutputSchema', 'curationResult', 'generateCurationProposal', 'curationFailureCode', body + '; return makeCurateTool')(
-    () => ({}), x => x, generateCurationProposal, curationFailureCode)
+  const { runManualCuration } = await import('../src/curation-channel.js')
+  const { curationResult } = await import('../src/tool-results.js')
+  const make = Function('buildOutputSchema', 'runManualCuration', 'curationResult', body + '; return makeCurateTool')(
+    () => ({}), runManualCuration, curationResult)
   let modelCalls = 0, writes = 0, applies = 0
   let onSave
   let target = 'allowed'

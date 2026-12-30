@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import {heartbeatResult,validateResult,curationResult} from "../src/tool-results.js"
 import {checkToolOutput,buildOutputSchema} from "../src/tool-output.js"
 import {readFile} from "node:fs/promises"
+import {renderProposeSkillResult} from "../src/skill-propose-text.js"
 const src=await readFile(new URL("../src/index.js",import.meta.url),"utf8")
 // Exercise the registered renderers without loading any account or memory store.
 function renderer(name){
@@ -38,4 +39,12 @@ test('curation retains failure code and never conflates a proposal with applicat
   const failed=curationResult({ok:false,action:"experience",code:"CURATION_MATERIAL_TOO_LARGE",reason:"材料过长"})
   assert.equal(failed.code,"CURATION_MATERIAL_TOO_LARGE");assert.match(show(failed),/CURATION_MATERIAL_TOO_LARGE/)
   assert.doesNotMatch(show(curationResult({ok:true,action:"experience",proposalId:"p"})),/已应用/)
+})
+test('legacy proposal saved receipt carries id, version and status without claiming promotion',()=>{
+  const message=renderProposeSkillResult({verdict:'saved',id:'skill:demo@2',version:2,status:'pending'}).join('\n')
+  assert.match(message,/skill:demo@2/)
+  assert.match(message,/版本 2/)
+  assert.match(message,/状态 pending/)
+  assert.match(message,/保存不等于转正/)
+  assert.doesNotMatch(message,/已进技能目录|本次会话即可用/)
 })

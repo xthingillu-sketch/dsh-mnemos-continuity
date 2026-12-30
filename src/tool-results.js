@@ -23,7 +23,15 @@ function feedback(out,{approvalAvailable=false,requested=false}={}){
     if(requested||!approvalAvailable)return {...out,nextAction:'stop',canRequestOnce:false,reason:'需要授权，但本次已申请或没有可用的审批入口。停止，不自动重试'}
     return {...out,nextAction:'request_once',canRequestOnce:true,reason:'仅在用户已委托该操作时，可用相同目标与参数加 requestOnce:true 申请一次；申请不等于批准'}
   }
-  if(out.code==='WRITE_UNCONFIRMED')return {...out,nextAction:'verify_result',canRequestOnce:false,reason:'写入结果未确认，先到原平台核对，勿重发'}
+  if(out.code==='WRITE_UNCONFIRMED'){
+    let reason='写入结果未确认，先到原平台核对，勿重发'
+    if(out.service==='bili'&&out.tool==='cover_probe')reason='封面可能已上传，诊断结果未确认。未上传正片或投稿，勿自动重试'
+    if(out.service==='bili'&&out.tool==='publish'){
+      if(out.outcome==='not_submitted')reason='本次未放行最终投稿，素材可能已上传。保留锁，先核对，勿重发'
+      if(out.outcome==='rejected')reason='投稿接口返回明确拒绝。保留锁，先核对，勿重发'
+    }
+    return {...out,nextAction:'verify_result',canRequestOnce:false,reason}
+  }
   if(stopCodes.has(out.code))return stop('停止，不重试、不绕行；requestOnce 不能替代授权')
   if(out.code==='ACCOUNT_REQUIRED')return {...out,nextAction:'select_account',canRequestOnce:false,reason:'先用 accounts 核对可用账号，明确目标后带 account 查询；不要自行换号'}
   return out

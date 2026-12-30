@@ -11,7 +11,8 @@ test('delegation instructions distinguish bound receipts from legacy tags', () =
   const submit = lines.find(line => line.startsWith('⑳'))
   const adopt = lines.find(line => line.startsWith('㉑'))
   for (const term of ['mnemos_task_handoff', '未绑定', 'mnemos_remember', 'childGraphId']) assert.ok(submit.includes(term), term)
-  for (const term of ['workerSessionId', 'pending', 'mnemos_task_update']) assert.ok(adopt.includes(term), term)
+  for (const term of ['workerSessionId', 'pending', 'mnemos_task', 'action:"update"', 'status:"done"', 'handoffId']) assert.ok(adopt.includes(term), term)
+  assert.ok(!adopt.includes('mnemos_task_update'), 'do not teach the deferred alias as the main path')
 })
 
 test("a handoff cannot satisfy two assignments even when it bears both labels", async () => {

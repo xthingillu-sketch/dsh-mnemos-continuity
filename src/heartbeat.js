@@ -15,7 +15,12 @@ export function makeHeartbeatReporter(write) {
     if (!result || result.skipped) return
     report('refresh', result.refresh?.ok === false)
     for (const item of result.results || []) {
-      if (item.name === 'curation_due' && item.ok && !item.result?.run?.dispatched) continue
+      // 自动整理只有在真的发起并成功完成一次尝试时才宣告恢复；
+      // 未到期、未配置（skipped）或冷却跳过都不算恢复，也不重复记失败。
+      if (item.name === 'curation_due' && item.ok) {
+        const run = item.result?.run
+        if (!run || run.skipped) continue
+      }
       report(item.name, item.ok === false)
     }
   }
@@ -62,7 +67,7 @@ export function createHeartbeat() {
             const result = await task.run(store)
             const dispatch = name === 'curation_due' && result?.run
             if (dispatch && dispatch.ok === false && !dispatch.skipped) {
-              results.push({name,ok:false,error:dispatch.reason || '整理投递失败',result})
+              results.push({name,ok:false,error:dispatch.reason || '整理失败',result})
             } else results.push({ name, ok: true, result })
           } catch (e) {
             results.push({ name, ok: false, error: String((e && e.message) || e) })

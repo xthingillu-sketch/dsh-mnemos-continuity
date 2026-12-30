@@ -119,3 +119,18 @@ test('identity pointer handbook separates triggers, upkeep, operations and origi
  assert.match(await topic('maintain'),/supersedes/);assert.match(await topic('design'),/反例/)
  const rule=mnemosSystemPromptLines().find(l=>l.startsWith('⑧.1'));assert.match(rule,/触发条件.*维护条件/)
 })
+test('skill body help is a single live source for versions, use and legacy staging',async()=>{
+ const overview=await get({topic:'mnemos_skill'})
+ assert.equal(overview.result.topic,'skills.overview')
+ for(const [query,id] of [['技能体','skills.overview'],['保存新技能或新版本','skills.save'],['比较两个版本','skills.diff'],['按实际使用版本留评价','skills.feedback'],['作废版本但保留地址','skills.retire'],['设置引用或目录投递','skills.delivery'],['异步评审与未通过状态','skills.review'],['旧 propose 兼容入口','skills.legacy']]){
+   assert.equal((await get({query})).items[0]?.topic,id,query)
+ }
+ assert.equal((await get({topic:'skills.propose'})).ok,false)
+ assert.equal((await get({topic:'skills.evidence'})).ok,false)
+ const legacy=(await get({topic:'mnemos_propose_skill'}));assert.equal(legacy.result.topic,'skills.legacy')
+ for(const word of ['verdict:"saved"','id','version','status','skill-proposals','memory-recurring','至少 1 个'])assert.ok(legacy.result.text.includes(word),word)
+ const open=(await get({topic:'skills.open'})).result.text
+ for(const word of ['skill:name@N','purpose:"use"','usageId','rejected','retired'])assert.ok(open.includes(word),word)
+ const save=(await get({topic:'skills.save'})).result.text
+ for(const word of ['parent','evidence','createWriteBack=false','投递上限不限制保存'])assert.ok(save.includes(word),word)
+})

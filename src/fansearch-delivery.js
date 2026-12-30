@@ -104,12 +104,15 @@ export function createFansearchDelivery({ mode, state, search, embedder, intentE
     // Defer even synchronous local scoring out of the pre/post hook stack.
     const handle = setImmediate(() => {
       void run(query, userIntent, exclude, controller).then(result => {
-        if (disposed || !result?.items?.length) return
+        if (disposed || pending.get(sid)?.controller !== controller || !result?.items?.length) return
         let queue = ready.get(sid)
         if (!queue) ready.set(sid, queue = new Map())
         const seen = state.seenFor(sid)
         for (const item of result.items) if (!seen.has(item.id) && !queue.has(item.id)) queue.set(item.id, item)
-      }).catch(report).finally(() => pending.delete(sid))
+      }).catch(report).finally(() => {
+        // A late completion must not evict a newer search for the same session.
+        if (pending.get(sid)?.controller === controller) pending.delete(sid)
+      })
     })
     pending.set(sid, { controller, handle })
   }
@@ -135,6 +138,17 @@ export function createFansearchDelivery({ mode, state, search, embedder, intentE
     return { ...decision, content: [...content, { type: 'text', text: formatAssociativeHint(items) }] }
   }
 
+  function reset(sid) {
+    const old = pending.get(sid)
+    ready.delete(sid)
+    pending.delete(sid)
+    if (old) {
+      clearImmediate(old.handle)
+      old.controller.abort(new Error('fansearch work boundary'))
+    }
+    state.reset(sid)
+  }
+
   function dispose() {
     disposed = true
     for (const { controller, handle } of pending.values()) {
@@ -145,5 +159,5 @@ export function createFansearchDelivery({ mode, state, search, embedder, intentE
     ready.clear()
   }
 
-  return { start, attach, dispose }
+  return { start, attach, reset, dispose }
 }

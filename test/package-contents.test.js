@@ -9,6 +9,8 @@ test('npm distribution contains runtime sources and installation scripts only in
   const files = new Set(pack.files.map(f => f.path))
   for (const removed of ['src/compaction-snapshot.js','src/snapshot-registration.js']) assert.ok(!files.has(removed),`retired module shipped: ${removed}`)
   assert.ok(files.has('src/session-event.js'))
+  for (const f of ["docs/context.md","docs/workspaces.md","docs/work-agent.md","docs/tool-presentation.md","docs/curation-channel.md"]) assert.ok(files.has(f), f)
+  assert.deepEqual([...files].filter(x=>x.startsWith("dev-lab/") || /[.](tgz|zip|asar|lock)$/.test(x)),[])
   const scripts = ['constitution-path', 'default-constitution', 'init-constitution', 'update-constitution'].map(n => `scripts/${n}.mjs`)
   scripts.push('scripts/memory-integrity-check.mjs')
   for (const file of ['src/pointer-store.js', 'src/pointer-ref.js', 'docs/pointers.md']) {
@@ -46,6 +48,14 @@ test('the main command runs every Ref, Map, Log and attachment suite without pac
     assert.deepEqual(scripts[script].split(' ').slice(0,2), ['node','--test'])
     assert.deepEqual(scripts[script].split(' ').slice(2).sort(),suites)
   }
+})
+
+test("new state suites run in the source tree; the lab never ships in the runtime package",()=>{
+  const {scripts}=JSON.parse(readFileSync("package.json","utf8"))
+  const expected=readdirSync("test").filter(x=>/^(work-|agent-|context-|presentation-|state-|curation-channel)/.test(x)&&x.endsWith(".test.js")).map(x=>"test/"+x).sort()
+  assert.ok(expected.includes("test/curation-channel.test.js"))
+  assert.ok(scripts.test.split(" && ").includes("npm run test:state"))
+  assert.deepEqual(scripts["test:state"].split(" ").slice(2).sort(),expected)
 })
 
 test('candidate metadata matches the target host and public guides', () => {

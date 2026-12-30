@@ -1,10 +1,12 @@
-# Mnemos 1.8.3｜网关使用与配置
+# Mnemos 1.10.0｜网关使用与配置
 
 **原则：只接需要的能力，不默认安装整套插件。** 例如一次视频调研只需热搜和评论，就让模型按需查这两项，不必同时注册投稿、私信、定时器或后台自动化。
 
 [可运行示例与本机接入步骤](../examples/gateway/README.md) · [原工具来源与归属](../examples/gateway/SOURCES.md)。原工具属于各自作者，Mnemos 只提供网关适配与组合示例。
 
-## 查用法和找外部工具是两件事
+## 本地手册、当前工具和外部服务
+
+按用途找内部或宿主工具：`mnemos_service({action:"discover",query:"查看维护清单"})`，用 `action:"describe",tool:"mnemos_maintenance_list"` 取契约。照原名执行；发现不代表授权。详见[按需呈现](tool-presentation.md)。
 
 `mnemos_service({action:"help",query:"热重载"})` 查本机手册，`topic:"gateway.reload"` 取单条正文。`topic:"mnemos_task_gate"` 也能查非网关工具。目录或搜索每页最多八项，用 `offset` 传回 `nextOffset`。帮助不依赖外部总开关，不产生授权。查已配置的外部操作才用 `action:"search"`。
 

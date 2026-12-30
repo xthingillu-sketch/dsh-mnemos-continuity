@@ -328,6 +328,10 @@ export class FanSearchState {
     return s
   }
 
+  reset(sessionId) {
+    this.sessions.delete(String(sessionId || ''))
+  }
+
   onTurn(sessionId, turn = 0) {
     const s = this._state(sessionId)
     s.turn = Number(turn) || 0

@@ -183,7 +183,7 @@ export const TOOL_OUTPUT_SPECS = {
       salience: str(), source: str(), detail: str(), dormIn: arr({ type: 'string' }), supersededBy: str(),
       code: str(), currentRev: num(), currentKeyRev: num(),
       // UUID reads also pass through persisted kinds such as task-handoff.
-      ...collectionFields, kind: str(), ...logFields, items: arr({ oneOf: [collectionItem, ...logItems] }),
+      ...collectionFields, kind: str(), status: str(), version: num(), ...logFields, items: arr({ oneOf: [collectionItem, ...logItems] }),
       resolution: {
         type: 'object', required: ['pointerId', 'rev', 'mode', 'targetId'],
         properties: { pointerId: str(), rev: num(), mode: str(), targetId: str(), key: str(), keyRev: num(), seq: num() },
@@ -246,7 +246,7 @@ export const TOOL_OUTPUT_SPECS = {
     type: 'object',
     required: ['ok', 'verdict'],
     properties: {
-      ok: bool(), verdict: str(), reason: str(), path: str(), missing: arr(), overlaps: arr(),
+      ok: bool(), verdict: str(), reason: str(), path: str(), missing: arr(), overlaps: arr(), id: str(), status: str(), version: num(),
       sourceNotVerified: str(), capLimit: num(), existingCount: num(),
       origin: str(), requiresUserConsent: bool(), eventsCount: num(),
       externalSource: {
@@ -380,7 +380,14 @@ function checkValue(spec, v, at, errors) {
     errors.push(`${at}: 不符合固定字段值`)
     return
   }
+  if (spec.enum && !spec.enum.includes(v)) {
+    errors.push(`${at}: 不在允许的枚举内`)
+    return
+  }
   switch (spec.type) {
+    case 'integer':
+      if (!Number.isInteger(v)) errors.push(`${at}: 应为整数`)
+      return
     case 'string':
       if (typeof v !== 'string') errors.push(`${at}: 应为字符串，实际 ${typeName(v)}`)
       return
@@ -426,6 +433,17 @@ function checkValue(spec, v, at, errors) {
 export function checkToolOutput(name, value) {
   const spec = TOOL_OUTPUT_SPECS[name]
   if (!spec) return { ok: false, errors: [`未知工具 ${name}（形状表里没有它）`] }
+  return checkDeclaredOutput(name, spec, value)
+}
+
+// The host validates the result, not a union of operation-specific input contracts.
+export function assertActionInput(name, spec, args) {
+  const errors = []
+  checkValue(spec, args, name, errors)
+  if (errors.length) throw new Error(`${name}: INVALID_INPUT (${errors[0]})`)
+}
+
+export function checkDeclaredOutput(name, spec, value) {
   const errors = []
   checkValue(spec, value, name, errors)
   return { ok: errors.length === 0, errors }
@@ -474,7 +492,7 @@ export function withToolOutputGate(tool, { onWarn = null, onExecute = null } = {
         }
       }
       const value = normalizeToolValue(await orig.call(this, args, exec))
-      const r = checkToolOutput(name, value)
+      const r = tool.output?.schema ? checkDeclaredOutput(name, tool.output.schema, value) : checkToolOutput(name, value)
       if (!r.ok && typeof onWarn === 'function') {
         onWarn(
           `[mnemos-tool-output] ${name} 的返回值与声明的形状不符（F-15 要防的就是这类脱节）：` +

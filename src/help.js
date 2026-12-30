@@ -5,25 +5,40 @@ let cached
 function index(){
   if(cached)return cached
   const groups=new Map(),entries=new Map(),aliases=new Map()
-  const md=readFileSync(new URL('../AI快速入门.md',import.meta.url),'utf8').replaceAll('\r','')
   let group,current,fence=false
-  for(const line of md.split('\n')){
-    if(/^```/.test(line))fence=!fence
-    const m=!fence&&/^(##|###) `([a-z][a-z0-9.-]*)` (.+)$/.exec(line)
-    if(m){
-      const [,level,topic,title]=m
-      if(entries.has(topic)||groups.has(topic))throw Error()
-      current=null
-      if(level==='##'){group=topic;groups.set(topic,{topic,title});continue}
-      if(!group||!topic.startsWith(group+'.'))throw Error()
-      current={topic,title,group,keys:'',lines:[]};entries.set(topic,current);const short=topic.slice(group.length+1);if(!aliases.has(short))aliases.set(short,topic);else aliases.set(short,null);continue
+  // The quick-start manual is the stable source for most help cards.  The
+  // skill-body contract has its own shipped document; skipping the old
+  // `skills` group keeps a single live source instead of teaching both the
+  // retired staging flow and the versioned skill body at once.
+  function ingest(md,skipGroup){
+    let skipping=false
+    for(const line of md.replaceAll('\r','').split('\n')){
+      if(/^```/.test(line))fence=!fence
+      const m=!fence&&/^(##|###) `([a-z][a-z0-9.-]*)` (.+)$/.exec(line)
+      if(m){
+        const [,level,topic,title]=m
+        if(level==='##'){
+          current=null
+          if(topic===skipGroup){skipping=true;group=null;continue}
+          skipping=false
+          if(groups.has(topic))throw Error()
+          group=topic;groups.set(topic,{topic,title});continue
+        }
+        if(skipping)continue
+        if(entries.has(topic)||groups.has(topic))throw Error()
+        current=null
+        if(!group||!topic.startsWith(group+'.'))throw Error()
+        current={topic,title,group,keys:'',lines:[]};entries.set(topic,current);const short=topic.slice(group.length+1);if(!aliases.has(short))aliases.set(short,topic);else aliases.set(short,null);continue
+      }
+      if(skipping||!current)continue
+      if(!fence&&line.startsWith('<!-- help: ')&&line.endsWith(' -->')){
+        current.keys=line.slice(11,-4)
+        for(const word of current.keys.split(' '))if(word.startsWith('mnemos_')){if(aliases.has(word))throw Error();aliases.set(word,current.topic)}
+      }else current.lines.push(line)
     }
-    if(!current)continue
-    if(!fence&&line.startsWith('<!-- help: ')&&line.endsWith(' -->')){
-      current.keys=line.slice(11,-4)
-      for(const word of current.keys.split(' '))if(word.startsWith('mnemos_')){if(aliases.has(word))throw Error();aliases.set(word,current.topic)}
-    }else current.lines.push(line)
   }
+  ingest(readFileSync(new URL('../AI快速入门.md',import.meta.url),'utf8'),'skills')
+  ingest(readFileSync(new URL('../docs/技能体.md',import.meta.url),'utf8'))
   if(fence||!groups.size||!entries.size)throw Error()
   for(const item of entries.values()){item.text=item.lines.join('\n').trim();delete item.lines;if(!item.text||item.text.length>1800)throw Error()}
   cached={groups,entries,aliases};return cached

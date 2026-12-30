@@ -4616,10 +4616,12 @@ console.log('== 97. ★ F-4 规则⑧补全三类 + 全部提示行不含字面�
   assert(sec6.includes('⑲') && sec6.includes('㉓'),
     '★★ 协作规则并入任务图节（开图/派活/收尾在同一节）')
   const rule25 = lines97.find((l) => l.startsWith('㉕')) || ''
-  assert(rule25.includes('mnemos_propose_skill') && rule25.includes('成功'),
-    '★★ ㉕ 明确成功路径也能沉淀（不只"失败→修好"）')
-  assert(rule25.includes('审核挡错') || rule25.includes('审核会挡错'),
-    '★★ ㉕ 说明审核兜底（降低"怕提错"的顾虑）')
+  assert(rule25.includes('可复用方法') && rule25.includes('保存') && rule25.includes('pending') && rule25.includes('不等评审'),
+    '★★ ㉕ 明确可复用方法可直接保存并立即引用（不只"失败→修好"，保存不等待评审）')
+  assert(rule25.includes('评审异步') && rule25.includes('rejected') && rule25.includes('不通知原会话'),
+    '★★ ㉕ 说明异步评审、未通过状态与不通知原会话（不误写为前置审核才可保存）')
+  assert(rule25.includes('usageId') && rule25.includes('不原地改正文') && rule25.includes('不自动替代旧版'),
+    '★★ ㉕ 明确评价按实际使用版本归属、禁止原地改正文、版本不自动替代')
   assert(rule25.includes('外部') && rule25.includes('用户同意'),
     '★★ ㉕ 外部来源保留需用户同意（V6-06）')
   const rule19 = lines97.find((l) => l.startsWith('⑲')) || ''
@@ -4633,7 +4635,7 @@ console.log('== 97. ★ F-4 规则⑧补全三类 + 全部提示行不含字面�
   assert(rule20.includes('自传体') && rule20.includes('不受限'),
     '★ ⑳ 同时说明子代理的自传体/纠错不受限（身份相同，只有分工不同）')
   const rule22 = lines97.find((l) => l.startsWith('㉒')) || ''
-  assert(rule22.includes('mnemos_task_close') && rule22.includes('未完成') && rule22.includes('不许默认成功'),
+  assert(rule22.includes('mnemos_task({action:"close"') && rule22.includes('未完成') && rule22.includes('不许默认成功'),
     '★★ ㉒ 规定收尾要如实标未完成（不许默认成功）')
   assert(rule22.includes('scratch') && rule22.includes('默认丢弃') && rule22.includes('keep'),
     '★★ ㉒ 写清 scratch 默认丢弃、要留加 keep（用户拍板的策略）')
@@ -4650,7 +4652,7 @@ console.log('== 97. ★ F-4 规则⑧补全三类 + 全部提示行不含字面�
   assert(rule14.includes('觉得有道理'), '★★ ⑭ 要明确禁止用"读过觉得有道理"顶替验证（这是最容易发生的自我欺骗）')
   const rule24 = lines97.find((l) => l.startsWith('㉔')) || ''
   // ★ 2026-10-21 V6-21：图从"只用于派活"升级为"任务档案/寻址空间"。
-  assert(rule24.includes('mnemos_task_open'), '★★ ㉔ 指向 mnemos_task_open（不写工具名就等于没说怎么开）')
+  assert(rule24.includes('mnemos_task({action:"open"'), '★★ ㉔ 指向 mnemos_task({action:"open"（不写工具名就等于没说怎么开）')
   assert(rule24.includes('档案') || rule24.includes('寻址'), '★★ ㉔ 把图定位为任务档案/寻址空间（不是待办清单）')
   assert(rule24.includes('派活') && rule24.includes('跨会话'), '★★ ㉔ 的触发条件：派活 / 跨会话 / 多条记忆（可判定）')
   assert(rule24.includes('todo') && rule24.includes('已完成'), '★★ ㉔ 与 todo 的分工：未完成在 todo，图只记已完成里程碑')
@@ -4686,8 +4688,8 @@ console.log('== 97. ★ F-4 规则⑧补全三类 + 全部提示行不含字面�
   assert(taskRule.length === 1 &&
     taskRule[0].includes('多个模型或子代理协作') &&
     taskRule[0].includes('单步小事') &&
-    taskRule[0].includes('task_done') &&
-    taskRule[0].includes('task_cite'),
+    taskRule[0].includes('action:"done"') &&
+    taskRule[0].includes('action:"cite"'),
     '★★ 任务图章节必须同时写清：多模型协作必须开图、单步小事不开、自己干的 done/cite')
   const reviewRule = lines97.filter((l) => l.startsWith('㉔.1'))
   assert(reviewRule.length === 1 &&
@@ -5186,11 +5188,14 @@ console.log('== 100. F-9：新建/评审两个写回开关拆开（2026-10-17 �
 
   // ★ source 级接线断言：两个开关必须各接各的（合回去这条就挂）
   const idx100 = (await fs.readFile(path.join(pluginRoot, 'src', 'index.js'), 'utf8')).replace(/\r\n/g, '\n')
-  assert(idx100.includes('writeBack: resolveSkillWriteBacks(config).createWriteBack'), '[F9] ★★ propose 工具接的是 createWriteBack')
-  assert(idx100.includes('writeBack: resolveSkillWriteBacks(resolved).reviewWriteBack'), '[F9] ★★ 评审心跳接的仍是 reviewWriteBack（review 路径不改 SKILL.md）')
-  assert(!idx100.includes('writeBack: config.reviewWriteBack'), '[F9] ★ 旧的"一个开关管两件事"接线已消失')
-  assert(idx100.includes('maxSkills: config.maxSkills'), '[F11] ★ 上限接到了工具（可配）')
-  assert(idx100.includes('session: exec?.agent?.session ?? null'), '[F10] ★ 工具把宿主会话交给 createSkill（否则取不到反例原文）')
+  const body100 = await fs.readFile(path.join(pluginRoot,'src','skill-body.js'),'utf8')
+  const compat100 = await fs.readFile(path.join(pluginRoot,'src','skill-compat.js'),'utf8')
+  const cat100 = await fs.readFile(path.join(pluginRoot,'src','skill-catalog.js'),'utf8')
+  assert(idx100.includes('createWriteBack:resolveSkillWriteBacks(resolved).createWriteBack') && body100.includes('ctx.createWriteBack === false') && compat100.includes('!ctx.createWriteBack'), '[F9] 两个新建入口都遵守写入开关')
+  assert(idx100.includes('writeBack:resolveSkillWriteBacks(resolved).reviewWriteBack') && idx100.includes('maintainSkills({dataFile:s.dataFile'), '[F9] 后台按版维护使用独立 reviewWriteBack')
+  assert(!idx100.includes('writeBack: config.reviewWriteBack'), '[F9] 新建不借用修订开关')
+  assert(idx100.includes('skillCatalog(store.dataFile,resolved,control') && cat100.includes('config.maxSkills') && !body100.includes('maxSkills'), '[F11] 容量限制投递，不得截断直接保存')
+  assert(idx100.includes('session:exec?.agent?.session') && compat100.includes('resolveSourceRef(ref,{session:ctx.session})'), '[F10] 兼容入口保留宿主来源核对')
 }
 
 console.log('== 101. F-10：反例必须可溯源（机械校验 + 原文交给验证者）==')
@@ -5732,18 +5737,23 @@ console.log('== 104. ★ F-15 结构性修复：所有工具的"声明 vs 实际
   // ★ 每个工具一段块：execute 只许 return <xxx>Result(...)；render 只许读**声明过**的字段。
   const methodish = new Set(['length', 'forEach', 'map', 'filter', 'join', 'every', 'some', 'slice', 'find', 'includes', 'indexOf', 'push', 'concat'])
   const blocks = []
-  // ★ 切片逻辑（实测数据，别再动）：
-  //   · 各工具的 `name: 'xxx'` 字面量都在**工厂函数**里，位置在 6.7KB~46KB；
-  //   · `export function apply` 在 31KB 处（**夹在中间**，所以它不能当起点，也不能当末块的终点）；
-  //   · `const toolDefs = [` 在末尾（45KB+）——**末块的终点用它之后的注册循环**。
-  //   一个工具的名字字面量**必须只出现一次**，否则切片错位（本项目在这上面栽了三次）。
+  // Stop the final factory at apply, not at the registration loop inside it.
+  // Otherwise any value.* read in unrelated initialization is mis-attributed to task_cite.
+  const tailAnchor = idxSrc104.indexOf('export function apply(ctx, config) {')
   const toolDefsAt = idxSrc104.indexOf('const toolDefs = [')
-  const tailAnchor = idxSrc104.indexOf('for (const tool of toolDefs)', toolDefsAt)
+  const registeredAt = idxSrc104.indexOf('for (const tool of registered)', toolDefsAt)
+  assert(tailAnchor > 0 && toolDefsAt > tailAnchor && registeredAt > toolDefsAt, '★ [F15] 工厂函数、装配、实际注册顺序完整')
+  assert(EXPECTED_TOOLS.every(name => {
+    const mark = `name: '${name}'`
+    const start = idxSrc104.indexOf(mark)
+    return start >= 0 && start < tailAnchor && start === idxSrc104.lastIndexOf(mark)
+  }), '★ [F15] 每个旧工具恰好一个工厂锚点，且在装配之前')
   for (let i = 0; i < EXPECTED_TOOLS.length; i++) {
     const start = idxSrc104.indexOf(`name: '${EXPECTED_TOOLS[i]}'`)
     const end = i + 1 < EXPECTED_TOOLS.length
       ? idxSrc104.indexOf(`name: '${EXPECTED_TOOLS[i + 1]}'`, start + 1)
       : tailAnchor
+    assert(start >= 0 && end > start && end <= tailAnchor, `★ [F15] ${EXPECTED_TOOLS[i]} 的切片完整且未越过装配边界`)
     blocks.push({ tool: EXPECTED_TOOLS[i], src: idxSrc104.slice(start, end) })
   }
   assert(blocks.every((b) => b.src.length > 0), '★ [F15] 前置：每个工具的源码块都被切出来了（否则后面的断言是空的）')
@@ -5930,7 +5940,7 @@ console.log('== 105. ★★ 注入消息的形状：role/id 必须齐（缺 role
   // ── ④ 已知注入点确实改成了构造器（点名核对，防止退回去）──
   const idxSrc = await fs.readFile(path.join(srcDir, 'index.js'), 'utf8')
   assert(!/registerSnapshotObserver|compactionTrial|injectReminder:|makeCompactionSnapshot|prune_compaction_snapshots/.test(idxSrc), '停用已退役的快照监听、写入、注入和清理入口')
-  assert(idxSrc.includes('target.followup(buildInjectedUserMessage('), '整理投递继续使用宿主消息构造器')
+  assert(idxSrc.includes('runAutoCurationChannel({ ctx, store, action') && !/pickIdleCurationAgent|target[.]followup/.test(idxSrc), '自动整理通过独立通道，不寻找空闲会话、不投递')
 }
 
 // ── 106. 信任标签：只提醒，不改召回/写入 ──

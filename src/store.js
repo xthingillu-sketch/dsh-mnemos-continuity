@@ -2583,9 +2583,9 @@ export class MemoryStore {
    */
 
   /** 找到一张任务图（open 或 closed 都算）。 */
-  findTaskGraph(taskId) {
+  findTaskGraph(taskId, records = this.memories) {
     const tag = `${TASK_TAG_PREFIX}${taskId}`
-    for (const m of this.memories.values()) {
+    for (const m of records.values()) {
       const tags = m.tags || []
       if (tags.includes(TASK_GRAPH_TAG) && tagMatches(tags, tag) && m.task) return m
     }

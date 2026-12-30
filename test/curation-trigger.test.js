@@ -4,6 +4,7 @@ import {mkdtemp} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import * as trigger from '../src/curation-trigger.js'
+import { runAutoCurationChannel } from '../src/curation-channel.js'
 const day=86400000,now=100*day
 const row=(id,n,status='core',tags=[])=>({id,summary:'x'.repeat(n),source:'autobiography',category:'identity',identityStatus:status,tags,createdAt:day})
 const core=row('rule',590),candidate=row('blocked',75,'candidate')
@@ -50,19 +51,17 @@ test('heartbeat distinguishes failed curation dispatch from skip or recovery',as
  assert.deepEqual(events,["MAINTENANCE_FAILED","MAINTENANCE_RECOVERED"])
 })
 
-test('automatic curation never occupies a slot without an idle target; ambiguous sends retain it',async()=>{
+test('automatic curation entry never looks for or dispatches to an idle session',async()=>{
  const {readFile}=await import('node:fs/promises')
- const {buildCurationDispatchMessage,pickIdleCurationAgent}=await import('../src/curation-dispatch.js')
  const source=await readFile(new URL('../src/index.js',import.meta.url),'utf8')
  const body=source.slice(source.indexOf('async function runAutoCuration('),source.indexOf('function makeCurateTool('))
- const run=Function('pickIdleCurationAgent','reserveIdentityAttempt','reserveExperienceAttempt','buildInjectedUserMessage','buildCurationDispatchMessage',body+';return runAutoCuration')(pickIdleCurationAgent,trigger.reserveIdentityAttempt,trigger.reserveExperienceAttempt,x=>x,buildCurationDispatchMessage)
+ assert.match(body,/runAutoCurationChannel/)
+ assert.doesNotMatch(body,/agents|followup|pickIdleCurationAgent|buildCurationDispatchMessage/)
+ const run=Function('runAutoCurationChannel',body+';return runAutoCuration')(runAutoCurationChannel)
+ const calls=[]
+ const ctx={get(name){calls.push(name);throw new Error('must not look up any host service when unconfigured')}}
  const store={dataFile:join(await mkdtemp(join(tmpdir(),'dispatch-test-')),'data.json')}
- const list=[],ctx={get:()=>({list:()=>list})};let sends=0
- const dispatch=()=>run(ctx,store,'experience')
- assert.equal((await dispatch()).skipped,true)
- list.push({status:'idle',id:'s1',followup:async()=>{sends++;throw new Error('private provider data')}})
- const bad=await dispatch();assert.equal(bad.ok,false);assert.doesNotMatch(bad.reason,/private/)
- assert.equal((await dispatch()).skipped,true);assert.equal(sends,1)
- list[0].followup=async()=>{sends++};const identity=await run(ctx,store,'identity')
- assert.equal(identity.dispatched,true);assert.equal(identity.applied,false);assert.equal(sends,2)
+ const identity=await run(ctx,store,'identity',{})
+ assert.equal(identity.skipped,true);assert.equal(identity.ok,false)
+ assert.equal(identity.code,'CURATION_ROUTE_UNCONFIGURED');assert.deepEqual(calls,[])
 })

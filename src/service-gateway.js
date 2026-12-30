@@ -22,8 +22,8 @@ const fail = code => ({ok:false,code})
 const actions = {stats:['service','tool'],propose:['service','args'],history:['service','tool'],integrations:[],list:[],search:['account','query','service','services'],inspect:['account','service'],import:['account','service','tools'],accounts:['service'],status:['service','account'],permissions:['service','account'],call:['checkpoint','requestOnce','account','service','tool','args','version']}
 export const serviceParameters = {type:'object',additionalProperties:false,required:['action'],properties:{
   requestOnce:{type:'boolean',description:'仅 call/write/operate。已获委托且 nextAction=request_once、canRequestOnce=true 才可按原参数申请一次。'},
-  action:{type:'string',enum:[...Object.keys(actions),'operate','pipeline','writes','write','repositories','help'],description:'help 查用法；list/search 找能力，integrations 看接入清单；import 看参数，call 只读；写先查 writes。配方 status/propose/history/stats 见 gateway.flow。'},
-  repo:{type:'string',description:'GitHub 先查 repositories，再填写获准仓库。'},service:{type:'string',description:'使用目录返回的服务标识。'},tool:{type:'string',description:'call/write 的单个工具名或 operate 的固定操作名；import 用 tools。'},
+  action:{type:'string',enum:[...Object.keys(actions),'operate','pipeline','writes','write','repositories','help','discover','describe'],description:'help 查用法；discover/describe 查本机能力与契约；list/search 找外部能力，integrations 看接入清单；import 看参数，call 只读；写先查 writes。配方 status/propose/history/stats 见 gateway.flow。'},
+  repo:{type:'string',description:'GitHub 先查 repositories，再填写获准仓库。'},service:{type:'string',description:'使用目录返回的服务标识。'},tool:{type:'string',description:'describe 或 call/write 的单个工具名或 operate 的固定操作名；import 用 tools。'},
   topic:{type:'string',description:'help：分类可配 query；精确条目或完整 mnemos_ 工具名直读 result.text，不传 query/offset。'},
   checkpoint:{type:'string',description:'仅 recipes.call：带原参数显式恢复，失效不会自动重跑。'},
   steps:{type:'array',description:'仅 pipeline：1–12 个只读步骤，id 唯一，首错停止。',items:{type:'object',required:['id','service','tool'],additionalProperties:false,properties:{

@@ -1,16 +1,26 @@
-# Mnemos (v1.8.3)
+# Mnemos (v1.10.0)
 
-**In Mnemos, the model is the reasoning component. The system that uses it carries the identity.**
+**Can a new session pick up yesterday’s work and still challenge yesterday’s decision?**
 
-Context gives a conversation a sense of life. It lets the model follow a half-finished thought, but a fresh inference does not inherit yesterday’s experience on its own. Mnemos keeps decisions, skills and rules across sessions and uses tools to check what happened.
+Mnemos is a DeepSeek Harness plugin. The model handles the current inference. The system keeps decisions, evidence and reusable methods outside the model. A new session with the right access can check what happened and decide what still applies. It cannot recover evidence that was never recorded.
 
-When you switch models, how can the next one tell why a decision was made?
+[中文](README.md) · [If the model stays the same, who learns? (Chinese)](docs/03-设计者视角.md) · [Install and back up](INSTALL.md) · [Full comparison (Chinese)](RELEASE.md)
 
-Mnemos is a DeepSeek Harness plugin. It keeps working agreements, evidence, task handoffs and tool permissions outside the model. With the same data and appropriate access, a new session can inspect a decision instead of having to trust a summary. It cannot recover evidence that was never recorded.
+## What changed from 1.8.3 to 1.10.0?
 
-[中文](README.md) · [Install and back up](INSTALL.md) · [Release notes](RELEASE.md)
+Upgrade directly from 1.8.3. The changes developed under 1.9.0 are included here. **Before upgrading, stop writers and back up the entire store and host sessions.** Automatic curation no longer uses idle sessions. Configure both `curationProvider` and `curationModel` if you rely on it.
 
-## What changes when upgrading from 1.8.0?
+[Versioned skills](docs/技能体.md) are addressable immediately after an internal save. Use `skill:name` to compare summaries and `skill:name@N` to read one version. Review, catalog delivery and usage feedback are independent. Back up `<dataFile>.skills.json` and the original skills directory before rollback.
+
+[Workspaces](docs/workspaces.md) keep separate references and discussions for different jobs in the same session. Switching does not clear context. A [reset](docs/context.md) replaces earlier visible history for the **whole session** with a handoff note once calls settle. It preserves the log. The note grants no authority.
+
+Use `mnemos_task` for graph actions and `mnemos_agent` for bound delegation. `mnemos_recall` defaults to search and now also supports session-local demotion and confirmed deletion. Find deferred tools with `discover` and `describe` on `mnemos_service`. The presentation filter applies to PTC, not native declarations.
+
+The first prompt now waits for initialization of identity and constitution material. Optional [Bilibili publishing and cover checks](docs/gateway-bilibili.md) require separate local setup and write permissions. A cover check uploads an image.
+
+The new host APIs were exercised offline with DSH 0.4.0-rc.2. Workspaces require `node:sqlite`. Saving a skill, recording use and submitting feedback require a writable workspace. Check the loaded version and existing service bindings after upgrading.
+
+## What still applies from 1.8.3?
 
 Keep a stable [Ref](docs/pointers.md) for the current procedure, use a [Map](docs/maps.md) when several lists change independently, or reply in a [task discussion](docs/task-logs.md). A pinned revision fixes the reference, not a copy of the record. Existing memory UUIDs still work.
 
@@ -20,9 +30,7 @@ Stop all writers and back up the entire data set, including SQLite sidecars, jou
 
 [Save and attach](docs/attachments.md) is recoverable, not atomic. If a combined request was interrupted, check the record and the address. Retry only in the original session, with the original operation ID and arguments. Do not issue a separate update while the outcome is unknown.
 
-Routine calls now include examples in the fixed prompt. For detailed help, pass `{"action":"help","topic":"mnemos_validate"}` to `mnemos_service`. A completed assessment is not independent verification of an external fact. Check `applied` for curation and `skipped` for maintenance.
-
-Curation validates changes before saving and again before applying. Invalid JSON, overlapping operations and unknown references now have distinct error codes. Automatic identity and experience dispatches have separate cooldowns that survive reloads. Delivery is not proof that a revision was applied.
+For detailed help, pass `{"action":"help","topic":"mnemos_validate"}` to `mnemos_service`. A completed assessment is not independent verification of an external fact. Check `applied` for curation and `skipped` for maintenance.
 
 ## Five things to try
 

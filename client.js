@@ -27,7 +27,10 @@ window.__ModuleLoader__.load({
       ["维护与归档","heartbeatEnabled","对话开始时唤醒心跳","关闭后不再随新对话唤醒；手动启停仍可用。","bool"],
       ["维护与归档","archiveMinAgeMs","短期记忆归档年龄","毫秒。减少会更早归档，默认 86400000（24 小时）。",0],
       ["维护与归档","archiveMaxShort","短期记忆条数上限","超过后在下一轮维护中尝试归档。",0],
-      ["自动整理","curationEnabled","自动整理身份和经验","关闭只停止自动触发，不影响手动整理。","bool"],
+      ["自动整理","curationEnabled","自动整理身份和经验","关闭只停止自动触发，不影响手动整理。自动整理需配置专用提供方与模型。","bool"],
+      ["自动整理","curationProvider","整理专用 · 提供方","自动整理要求专用提供方和模型齐全。手动整理也优先用此路由。","text"],
+      ["自动整理","curationModel","整理专用 · 模型","专用配置都空时，只有手动整理可用会话路由。只填一项则拒绝调用。","text"],
+      ["自动整理","curationFailureCooldownMinutes","整理失败后的重试冷却","分钟。自动整理失败后等待多久再试；成功应用后按到期条件。",1],
       ["自动整理","identityCandidateTrigger","身份候选触发条数","候选达到此数量时进入整理判断。",1],
       ["自动整理","identityFallbackDays","身份整理兜底周期","天。未达候选条数时仍按周期检查。",1],
       ["自动整理","identityCooldownHours","身份整理冷却时间","小时。避免连续触发整理。",1],
@@ -301,7 +304,7 @@ window.__ModuleLoader__.load({
           h('summary',{style:{...summary,paddingBlock:6}},(profile?'写入操作 · 直接授权':'写入操作 · 全局可用')+' · '+source.tools.length+' 项'),
           h('p',{style:minor},profile?'关闭时需单次授权，开启后直接执行。外部模块禁用时，此处保留选择但不能执行。':'关闭后所有账号均不可使用。开启后仍按各账号的授权执行。'),
           ...source.tools.map(t=>{
-            const key='write:'+module+':'+source.key+':'+t.name
+            const key='write:'+module+':'+(t.key??source.key)+':'+t.name
             const blocked=profile&&grants.includes('off:'+key)
             return control(key+suffix,t.description,!profile,blocked?'外部模块已禁用 · '+t.name:t.name)
           }))

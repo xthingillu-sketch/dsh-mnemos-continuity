@@ -1,6 +1,6 @@
-# 安装与配置 Mnemos（v1.8.3）
+# 安装与配置 Mnemos（v1.10.0）
 
-首次安装从第 0 节开始。已经装过的用户请**先看第 3 节，再执行安装命令**。从 1.8.0 升级的差异见[发行说明](RELEASE.md)。
+首次安装从第 0 节开始；已有环境先看第 3 节和[从 1.8.3 升级的变化](RELEASE.md)。宿主最低版本不保证支持会话重置、执行守卫或子代理预留号。离线测试目标为 DSH 0.4.0-rc.2。
 
 > **使用同一记忆库，就是共享全局地址的写权限。** 同库已识别会话均可更改全局 Ref 和 Map，包括身份入口。新建讨论同库可读，不能作为盲评区。旧私有条目不自动开放。需要隔离时请分开数据目录。
 
@@ -22,7 +22,7 @@
 | `fansearchIntentEnabled` | 关 | 联想开启时试用标题触发及用户意图排序 |
 
 > 这份文件只写**你要做的事**：装、配、验证、排错、数据放哪。
-> 它是什么、值不值得用 → `docs/01-简介.md`；有什么机制 → `docs/02-architecture-机制清单.md`；为什么这样设计 → `docs/03-设计者视角.md`。
+> [它是什么](docs/01-简介.md) · [有哪些机制](docs/02-architecture-机制清单.md) · [设计者为什么这样做](docs/03-设计者视角.md)
 > 装完先用 `mnemos_service({action:"help"})` 查看本地帮助。用 `topic:"start.setup"` 读取新装检查，不必全篇导入[手册](AI快速入门.md)。
 
 ## 安装前先确认三件事
@@ -39,7 +39,7 @@
 >
 > | 仍然可用 | 暂时失效（都在心跳里） |
 > |---|---|
-> | 写记忆 / 检索 / 取详情 · 标记作废 · 暂时无关 · 真删除 · 隔离验证 · 任务图工具 | 闲置降权 · 按龄归档 · 超量归档 · 验证记录超窗销毁 · 孤儿任务图回收 · "该用未用"判定 · 技能评审 · 定时整理 |
+> | 写记忆 / 检索 / 取详情 · 标记作废 · 暂时无关 · 真删除 · 隔离验证 · 任务图工具 | 闲置降权 · 按龄归档 · 超量归档 · 验证记录超窗销毁 · 孤儿任务图回收 · 技能使用记录核对 · 技能评审 · 定时整理 |
 >
 > 也就是说：**记忆会一直往里长，但不会自动整理**。想整理时手动说一句"把这次会话归档"（`mnemos_consolidate`）即可；
 > 其余功能随时可以把 `heartbeatEnabled` 改回 `true` 再开。
@@ -66,22 +66,20 @@ ls ~/.dsh/profiles         # 看有哪些 profile（桌面版一般是 desktop�
 本包是标准 **bundle**：`package.json` 里带了 `dsh.bundle.patch` 声明，
 所以**装上去它自己会登记到组合树里**，你不用手工改 profile 补丁。
 
-### 方式 A：按版本从 npm 安装
+### 方式 A：从 npm 获取指定版本
 
-先在 [npm 包页面](https://www.npmjs.com/package/dsh-mnemos-continuity)确认目标版本可用。下列命令指定版本，避免误装另一个 `latest`。
+先用 `npm view dsh-mnemos-continuity@1.10.0 version` 核实所用源。只有返回 `1.10.0` 且确认来源可信时，才在空目录执行 `npm pack dsh-mnemos-continuity@1.10.0`。按方式 B 核验和安装。查不到时不要改用 `latest`，它可能仍指向旧版。
 
-```sh
-dsh plugin --profile <profile> add dsh-mnemos-continuity@1.8.3
-```
+定制实例先比较原有服务注册和本机设置。通用包不能直接覆盖定制入口。
 
 ### 方式 B：从本地安装包使用
 
-1. 从可信来源取得 `dsh-mnemos-continuity-1.8.3.tgz`。将文件的 SHA-256 与发布方提供的校验值比对。不一致就停止。
+1. 从可信来源取得 `dsh-mnemos-continuity-1.10.0.tgz`。将文件的 SHA-256 与发布方提供的校验值比对。不一致就停止。
 2. 将包解压到**全新、稳定**的目录，确认里面的 `package/package.json` 包名与版本。保留整个目录，不能只拷入口。
 3. 选择含 `package.json` 的那一层建立链接。不要把运行数据放进去。
 
 ```sh
-tar -xzf dsh-mnemos-continuity-1.8.3.tgz -C "<已经创建的空目录>"
+tar -xzf dsh-mnemos-continuity-1.10.0.tgz -C "<已经创建的空目录>"
 dsh plugin --profile <profile> add "link:<解压目录的绝对路径>/package"
 ```
 
@@ -92,16 +90,20 @@ SHA-256 可用 PowerShell 的 `Get-FileHash -Algorithm SHA256`、Linux 的 `sha2
 ## 3. 从旧版升级或回退
 
 ### 升级前，先停写和备份
+**从 1.8.3 升级：** 自动整理不再借用空闲会话。要继续使用，请核对[专用路由](docs/curation-channel.md)。技能评审使用另一组设置；关掉自动整理不会同时关掉技能评审。
 
 1. 找到所有共用此库的实例。核对 `dataFile`、`constitutionFile`、本地工具清单和技能目录。停止所有写入者，按第 11 节保存同一时间点的整套副本。不要在应用运行时只复制主库。
 2. 在隔离副本上核实旧 UUID 能打开。使用过试用版的用户，还要检查固定地址、当前目标及未完成的挂接。旧全局写名单或单键授权不再限制全局写入。
 3. 确认所有共用实例都能读取目标格式，选第 2 节的一种方式更新。使用本地链接时保留旧包，勿用解压覆盖替代备份。
 4. 按第 4 节加载新版本，并按第 6 节检查。若数据路径意外变化，先停写，核对旧路径和备份；不要直接覆盖文件。
+5. 工作空间要求 `node:sqlite`。保存技能、登记使用和反馈也要求当前工作可写。所有实例应使用同一规范化数据路径，勿混用链接别名。生产环境切换前，先在独立副本核验工作段、回查和授权。此包不默认注册 npm 身份检查或 Ollama 本地查询；本机定制用户请核对 `gatewayNpm` 和 `gatewayOllama`。
 
 ### 哪些操作会改动存储格式
 
 | 操作 | 影响 |
 |---|---|
+| 创建或使用工作空间 | 工作段索引保存在工作库，回查原话还依赖原宿主会话 |
+| 保存技能、登记使用或留评 | 写入新版技能库；旧目录仍保留。旧客户端不能从新版库恢复版本链 |
 | 按 UUID 读记忆、读取已有指针 | 不要求把旧 UUID 转换为指针；只读不升级指针库 |
 | 在 v1 指针库首次创建全局 Map | 指针库升至 v2 |
 | 新建会话 Ref 或 Map | 指针库使用 v3，新条目支持只读分享 |
@@ -153,7 +155,7 @@ $env:ELECTRON_RUN_AS_NODE = 1
 
 ## 6. 验证装好了
 
-1. 在插件管理器核对目标 profile、来源、启用状态和版本 `1.8.3`。检查 `mnemos.log` 中 `dataFile=` 和 `constitutionFile=` 的实际路径。
+1. 在插件管理器核对目标 profile、来源、启用状态和版本 `1.10.0`。检查 `mnemos.log` 中 `dataFile=` 和 `constitutionFile=` 的实际路径。
 2. 在新会话向 `mnemos_service` 传下面的 JSON。预期返回 `ok:true`，且 `result.topic` 为 `memory.ref`。此检查只读，不触发维护，也不要求登录外部账号。
 
 ```json
@@ -177,25 +179,28 @@ $env:ELECTRON_RUN_AS_NODE = 1
 | 工具 | 作用 |
 |---|---|
 | `mnemos_service` | 查本地帮助、发现工具、核对权限和执行获准操作 |
-| `mnemos_task_handoff` / `mnemos_task_gate` | 绑定执行会话提交署名交接 / 独立评审；创建者另用 `mnemos_task_update` 签收 |
+| `mnemos_work` / `mnemos_context` | 组织工作、挂引用 / 查看在途操作、回查原话和请求重置 |
+| `mnemos_agent` / `mnemos_task` | 邀请与绑定后派工 / 开图、更新、登记依赖与里程碑、收尾 |
+| `mnemos_task_handoff` / `mnemos_task_gate` | 绑定执行会话提交署名交接 / 独立评审；图主用 `mnemos_task` 的 `update` 签收 |
 | `mnemos_curate` | 整理可能应用变更，核 `applied`；不是预览 |
 | `mnemos_remember` | 写记忆（自动盖会话标记；可一次完成"写纠正 + 作废旧条"）；可选 [attach 挂接](docs/attachments.md)，不能同时作废旧卡 |
-| `mnemos_recall` / `mnemos_open` | 检索摘要 / 取某条详情 |
+| `mnemos_recall` / `mnemos_open` | 默认检索摘要 / 打开详情。`recall` 另支持会话降权和真删，真删须明确授权并核对双 ID |
 | `mnemos_pointer` | [Ref 和 Map](docs/maps.md)，以及[任务讨论与封写](docs/task-logs.md) |
 | `mnemos_consolidate` | 把本会话的短时记忆归档为长期 |
 | `mnemos_validate` | 核对材料看 `status`、`verdict` 或 `code`；不独立证实外部事实 |
 | `mnemos_constitution` | 读宪法（只读） |
 | `mnemos_delete` | **真删除**（不可恢复） |
 | `mnemos_deprecate` / `mnemos_dormant` | 标记作废 / 标"本会话暂时无关"（可撤销） |
-| `mnemos_propose_skill` | 提议新建技能（failure-fixed 要反例+正例；memory-recurring 要 ≥3 个跨会话事件、正反例至少一种；external-rewrite 要来源记录，且默认只暂存、保留需你确认） |
-| `mnemos_task_open` / `mnemos_task_update` / `mnemos_task_close` / `mnemos_task_done` / `mnemos_task_cite` | 任务图（任务档案/寻址空间）：开图 / 填回执 / 收尾 / 记已完成里程碑 / 登记依赖 —— 派活、跨会话、或会产出多条记忆时用；未完成步骤用宿主 todo，图不复制结论正文 |
+| `mnemos_skill` | [版本保存、选择、评价、投递和作废](docs/技能体.md)；通过 `mnemos_service` 查契约 |
+| `mnemos_propose_skill` | 兼容旧提案。允许直存时内部方法转待审版。外部改写只暂存，保留需用户同意。禁用新建不会一并关闭旧暂存 |
+| `mnemos_task_*` 旧分立操作 | `open/update/close/done/cite` 仍可按原名调用；签名交接和评审未合并 |
 | `mnemos_heartbeat` / `mnemos_maintenance_list` / `mnemos_heartbeat_toggle` | 运行维护 / 列启用项 / 空参查开关，传 `enabled` 修改 |
 
 ## 8. 后台维护在做什么（心跳）
 
 按设置可能注册 `curation_due`（定期整理，可能调用模型）、`decay`（衰减降权）、`archive_due`（按龄归档）、`archive_when_full`（超量归档）、
 `prune_validation`（隔离验证记录超窗销毁，留台账）· `reclaim_tasks`（孤儿任务图超期强制归档）·
-`missed_usage`（该用未用判定，**会调 AI**）· `review_skills`（技能评审，**会调 AI**）
+`missed_usage`（任务引用与使用记录核对，不调模型）· `review_skills`（启用时可能调用模型评审与维护）
 
 **一个定时器跑整张注册表**：`heartbeatIntervalMs` 管的是全部维护任务。
 配置允许时新一轮对话会自动开启心跳。要关闭后台自动维护，设置 `heartbeatEnabled:false`。手动执行仍有副作用。结果先查 `skipped` 和 `refresh.ok`，再检查各个维护项。
@@ -207,7 +212,7 @@ v1.7.1 已移除空闲学习：`learner-loop`、`mnemos_learner_kick`、learner 
 开放任务改由**宿主自动化任务**承担：用宿主定时任务给主模型发提示，会话按正常流程 recall / 写记忆。
 不再需要 `learnerProvider` / `learnerModel` / `learnerAgentPreset` / `learnerTasksFile`，也不需要专用 learner 会话。
 
-自动 curation 也不再依赖 `auxProvider`：它找一个空闲会话，注入一次 `mnemos_curate`；没有空闲会话就跳过。
+自动整理只用专用 `curationProvider` 与 `curationModel`，均须配置。未配或半配不发送，不借空闲会话。手动整理也优先专用路由，仅两项均空时用会话路由；半配拒绝。配置前确认目标供应商可接收脱敏后的整理材料。详见[整理通道](docs/curation-channel.md)。
 ## 10. 记忆与维护配置（网关另见专项指南）
 
 写在 `~/.dsh/profiles/<name>/cordis.patch.yml`：
@@ -223,6 +228,9 @@ v1.7.1 已移除空闲学习：`learner-loop`、`mnemos_learner_kick`、learner 
     heartbeatIntervalMs: 1800000   # 心跳周期（毫秒），默认 30 分钟；0 = 禁用
     heartbeatEnabled: true         # 心跳初值；false = 持久关闭
     curationEnabled: true          # 自动身份/经验整理；false = 关闭
+    curationProvider: ""           # 与模型成对；均空时跳过自动整理
+    curationModel: ""
+    curationFailureCooldownMinutes: 60
     identityCandidateTrigger: 5    # 身份候选达到多少条触发整理
     identityFallbackDays: 30       # 候选不足 5 条时的 30 天兜底
     experienceIntervalDays: 7      # 经验整理周期（天）；不按条数触发
@@ -240,7 +248,7 @@ v1.7.1 已移除空闲学习：`learner-loop`、`mnemos_learner_kick`、learner 
     # fansearchEmbeddingDeadlineMs: 20000 # 后台检索整次截止；工具结果零等待
     # embedding 正常时单跑；失败或超时后临时并行机械检索，恢复即停
     # shadow 始终并行；优先 embedding，失败用机械结果，影子日志在后台写
-    # —— 辅助路由（validation 兜底；自动 curation 已改为空闲会话注入，不用这里）——
+    # —— 辅助路由（validation 兜底；自动整理不用此路由）——
     auxProvider: ""                # 留空 = 走父会话/主模型
     auxModel: ""                   # 留空 = 走父会话/主模型
     # —— 隔离验证（mnemos_validate）——
@@ -248,17 +256,17 @@ v1.7.1 已移除空闲学习：`learner-loop`、`mnemos_learner_kick`、learner 
     validateProvider: ""           # 隔离验证 provider
     validateModel: ""              # 隔离验证 model
     # —— 技能 ——
-    createWriteBack: true          # 新建技能是否直接入目录
-    externalSkillWriteBack: false  # 外部来源技能是否允许自动入目录（默认只暂存，等你确认）
-    reviewWriteBack: true          # 修改已有技能是否真的改写（false = 只出建议）
-    maxSkills: 30                  # 技能目录容量上限
+    createWriteBack: true          # 内部方法可直接存待审版
+    externalSkillWriteBack: false  # 兼容保留，不代替用户许可
+    reviewWriteBack: true          # 允许后台评审及追加修订候选
+    maxSkills: 30                  # 仅限制主动投递，不限保存
     reviewEnabled: true            # 是否启用技能评审
     reviewProvider: "deepseek-account"   # 必须与当前可用 provider 一致
     reviewModel: "deepseek-flash"
     reviewMaxPerCycle: 3           # 每周期最多评审几个
 ```
 
-**一个耦合点**：`reviewProvider` / `reviewModel` 必须与当前可用的 provider 一致，否则技能评审会**静默失败**（技能不会变差，但也不会变好）。
+检查 `reviewProvider` / `reviewModel` 及实际心跳回执。评审可能计费。路由故障时保留待审，调用故障会触发冷却。
 
 ## 11. 数据在哪 · 备份 · 换位置
 
@@ -273,9 +281,11 @@ v1.7.1 已移除空闲学习：`learner-loop`、`mnemos_learner_kick`、learner 
 
 不确定就看 `mnemos.log` —— 每次启动都打印实际解析到的两个路径。
 
+**技能体升级与回退。** 停写后保存 `<dataFile>.skills.json`、旧 `skills/`、`skill-proposals/` 和旧台账。保留升级前整套快照。回退前再单独封存新数据，切回原包及同一时点的原库。旧版不会读取新侧车。见[版本与来源](docs/技能体.md)。
+
 **停止所有写入后再备份。** 保存 `memory.json`、`memory-tombstones.json`、`constitution.json`、`skills/` 和本机配置。使用指针时须一并保存同目录 `memory.json.pointers.sqlite` 及配套日志。自定义 `dataFile` 时，指针库名按实际文件名追加 `.pointers.sqlite`。 使用讨论区时，一并保留同基名的 `.task-logs.sqlite` 和配套日志。 使用复合写入时须一并保留 `.attachments.sqlite`、`.attachments.sqlite.guard` 和配套日志。见[恢复与回退](docs/attachments.md)。
 
-自动整理：一并保留 `<dataFile>.identity-dispatch.json` 和 `<dataFile>.experience-dispatch.json`（如存在）。它们只记最近投递预约时间，不是整理结果。预约完成但投递不明时，本轮不重发，等待冷却。无空闲会话则不预约。
+保留 `<dataFile>.workspaces.sqlite` 及配套日志、`<dataFile>.agents.json`、`<dataFile>.curation-channel.json`、同目录 `work-context/` 重置账本、旧版 `*.identity-dispatch.json` 和 `*.experience-dispatch.json`（如有）。工作段引用宿主原始会话事件，须同时备份原会话；不要单独搬回待执行首注。旧包不理解新侧车，回退应使用同一时点的整套备份。
 所有共用库的客户端都要理解新格式。换位置或回退前先读[目录迁移与回退](docs/maps.md)。只恢复其中一份可能使映射和目标不一致。
 
 **换位置**：把 `dataFile` 与 `constitutionFile` 显式写上，指向新路径，然后完全重启。
